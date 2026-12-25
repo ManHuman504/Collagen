@@ -390,6 +390,127 @@ async fn video_finish(
     result
 }
 
+/// Аргументы ffmpeg для Live Photo: MP4 (Android Motion Photo) или MOV с идентификатором (Apple).
+fn live_ffmpeg_args(
+    format: &str,
+    fps: u32,
+    quality: f64,
+    input_pattern: &str,
+    output_path: &str,
+    identifier: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut args = ffmpeg_args("mp4", fps, quality, input_pattern, output_path)?;
+    if format.eq_ignore_ascii_case("mov") {
+        // Use mdta metadata keys so `com.apple.quicktime.content.identifier` is written as a real tag.
+        if let Some(pos) = args.iter().position(|a| a == "-movflags") {
+            if pos + 1 < args.len() {
+                args[pos + 1] = "+faststart+use_metadata_tags".to_string();
+            }
+        }
+        let out = args.pop().ok_or_else(|| "Пустые аргументы ffmpeg".to_string())?;
+        if let Some(id) = identifier.filter(|s| !s.trim().is_empty()) {
+            args.push("-metadata".to_string());
+            args.push(format!("com.apple.quicktime.content.identifier={id}"));
+        }
+        args.push(out);
+    }
+    Ok(args)
+}
+
+/// Кодирует накопленные кадры во временный MP4/MOV и возвращает байты файла в base64.
+/// Используется для сборки Live Photo (Android Motion Photo / пара JPG+MOV) на стороне JS.
+#[tauri::command]
+async fn video_finish_base64(
+    job_id: String,
+    format: String,
+    fps: u32,
+    quality: f64,
+    identifier: Option<String>,
+    state: State<'_, ExportState>,
+) -> Result<String, String> {
+    let job = {
+        let jobs = state
+            .jobs
+            .lock()
+            .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+        jobs.get(&job_id)
+            .cloned()
+            .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
+    };
+    let fmt = format.trim().to_ascii_lowercase();
+    let ext = match fmt.as_str() {
+        "mp4" => "mp4",
+        "mov" => "mov",
+        other => return Err(format!("Неподдерживаемый формат Live Photo: {other}")),
+    };
+    if job.count == 0 {
+        remove_dir_if_exists(&job.dir);
+        if let Ok(mut jobs) = state.jobs.lock() {
+            jobs.remove(&job_id);
+        }
+        return Err("Не отрисовано ни одного кадра".to_string());
+    }
+    let output_path = job.dir.join(format!("live-output.{ext}"));
+    let pattern = job.dir.join("frame_%06d.jpg").to_string_lossy().to_string();
+    let args = live_ffmpeg_args(
+        &fmt,
+        fps,
+        quality,
+        &pattern,
+        &output_path.to_string_lossy(),
+        identifier.as_deref(),
+    );
+    let result: Result<String, String> = match args {
+        Err(e) => Err(e),
+        Ok(args) => {
+            let out_path = output_path.clone();
+            let output = tauri::async_runtime::spawn_blocking(move || {
+                Command::new("ffmpeg")
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .output()
+            })
+            .await
+            .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))
+            .and_then(|res| match res {
+                Ok(o) => Ok(o),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err("FFmpeg не найден. Установите ffmpeg и добавьте его в PATH.".to_string())
+                }
+                Err(e) => Err(format!("Не удалось запустить ffmpeg: {e}")),
+            })
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let detail: String = stderr.trim().chars().take(1200).collect();
+                    Err(format!(
+                        "Ошибка кодирования Live Photo (ffmpeg): {}",
+                        if detail.is_empty() {
+                            format!("код завершения {:?}", output.status.code())
+                        } else {
+                            detail
+                        }
+                    ))
+                }
+            });
+            match output {
+                Ok(()) => fs::read(&out_path)
+                    .map(|bytes| BASE64.encode(bytes))
+                    .map_err(|e| format!("Не удалось прочитать закодированный файл: {e}")),
+                Err(e) => Err(e),
+            }
+        }
+    };
+
+    remove_dir_if_exists(&job.dir);
+    if let Ok(mut jobs) = state.jobs.lock() {
+        jobs.remove(&job_id);
+    }
+    result
+}
+
 /// Отменяет задание: удаляет временные кадры и запись о задании.
 #[tauri::command]
 fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), String> {
@@ -412,18 +533,36 @@ fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), Str
     Ok(())
 }
 
+/// Информация о платформе для анонимной статистики (без имени хоста и пользователя).
+#[derive(serde::Serialize)]
+struct SystemInfo {
+    platform: String,
+    arch: String,
+}
+
+#[tauri::command]
+fn get_system_info() -> SystemInfo {
+    SystemInfo {
+        platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
 /// Точка входа приложения.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(ExportState::default())
         .invoke_handler(tauri::generate_handler![
             save_binary_file,
             video_begin,
             video_push_frame,
             video_finish,
-            video_cancel
+            video_finish_base64,
+            video_cancel,
+            get_system_info
         ])
         .run(tauri::generate_context!())
         .expect("ошибка при запуске приложения «Коллаген»");
@@ -480,5 +619,39 @@ mod tests {
         assert!(gif.contains("-loop 0"));
 
         assert!(ffmpeg_args("avi", 30, 0.5, "a", "b").is_err());
+    }
+
+    #[test]
+    fn builds_live_mov_args_with_identifier() {
+        let args = live_ffmpeg_args(
+            "mov",
+            30,
+            0.85,
+            "/tmp/frame_%06d.jpg",
+            "/tmp/live.mov",
+            Some("ABC123"),
+        )
+        .unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("-c:v libx264"));
+        assert!(joined.contains("+faststart+use_metadata_tags"));
+        assert!(joined.contains("-metadata com.apple.quicktime.content.identifier=ABC123"));
+        assert_eq!(args.last().map(String::as_str), Some("/tmp/live.mov"));
+    }
+
+    #[test]
+    fn builds_live_mp4_args_without_identifier() {
+        let args = live_ffmpeg_args("mp4", 24, 0.8, "in_%06d.jpg", "out.mp4", None).unwrap();
+        let joined = args.join(" ");
+        assert!(!joined.contains("content.identifier"));
+        assert!(joined.contains("-movflags +faststart"));
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+    }
+
+    #[test]
+    fn system_info_is_not_empty() {
+        let info = get_system_info();
+        assert!(!info.platform.is_empty());
+        assert!(!info.arch.is_empty());
     }
 }

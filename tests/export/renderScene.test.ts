@@ -1,18 +1,31 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { BUILTIN_SHAPE_PATHS, evaluateScene, generateLayout } from '../../src/domain';
-import type { MediaAsset, Project, SceneCell, SceneFrame, ShapeSpec } from '../../src/domain/types';
+import type { MediaAsset, Project, SceneCell, SceneFrame, ShapeKind, ShapeSpec } from '../../src/domain/types';
 import { clearMediaCache, renderScene } from '../../src/render/renderScene';
 
 // ---------------------------------------------------------------------------
 // Поддельный 2D-контекст: записывает вызовы вместе с alpha и fillStyle.
 // ---------------------------------------------------------------------------
 
+interface Matrix {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  e: number;
+  f: number;
+}
+
 interface CtxCall {
   method: string;
   args: unknown[];
   alpha: number;
   fillStyle: string;
+  /** Матрица трансформации контекста в момент вызова. */
+  matrix: Matrix;
 }
+
+const IDENTITY: Matrix = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
 
 class FakeCtx {
   calls: CtxCall[] = [];
@@ -21,18 +34,43 @@ class FakeCtx {
   globalCompositeOperation = 'source-over';
   imageSmoothingEnabled = true;
   imageSmoothingQuality = 'low';
+  matrix: Matrix = { ...IDENTITY };
+  private matrixStack: Matrix[] = [];
 
   private rec(method: string, args: unknown[]): void {
-    this.calls.push({ method, args, alpha: this.globalAlpha, fillStyle: String(this.fillStyle) });
+    this.calls.push({
+      method,
+      args,
+      alpha: this.globalAlpha,
+      fillStyle: String(this.fillStyle),
+      matrix: { ...this.matrix },
+    });
   }
 
   save(): void {
+    this.matrixStack.push({ ...this.matrix });
     this.rec('save', []);
   }
   restore(): void {
+    const prev = this.matrixStack.pop();
+    if (prev) this.matrix = prev;
     this.rec('restore', []);
   }
   setTransform(...a: unknown[]): void {
+    if (a.length === 1 && a[0] && typeof a[0] === 'object') {
+      const m = a[0] as Partial<Matrix>;
+      this.matrix = {
+        a: m.a ?? 0,
+        b: m.b ?? 0,
+        c: m.c ?? 0,
+        d: m.d ?? 0,
+        e: m.e ?? 0,
+        f: m.f ?? 0,
+      };
+    } else if (a.length >= 6) {
+      const [a0, b0, c0, d0, e0, f0] = a as number[];
+      this.matrix = { a: a0, b: b0, c: c0, d: d0, e: e0, f: f0 };
+    }
     this.rec('setTransform', a);
   }
   clearRect(...a: number[]): void {
@@ -65,11 +103,30 @@ class FakeCtx {
   arc(...a: number[]): void {
     this.rec('arc', a);
   }
-  translate(...a: number[]): void {
-    this.rec('translate', a);
+  translate(x: number, y: number): void {
+    const m = this.matrix;
+    m.e += m.a * x + m.c * y;
+    m.f += m.b * x + m.d * y;
+    this.rec('translate', [x, y]);
   }
-  scale(...a: number[]): void {
-    this.rec('scale', a);
+  scale(sx: number, sy: number): void {
+    const m = this.matrix;
+    m.a *= sx;
+    m.b *= sx;
+    m.c *= sy;
+    m.d *= sy;
+    this.rec('scale', [sx, sy]);
+  }
+  rotate(angle: number): void {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const m = this.matrix;
+    const { a, b, c, d } = m;
+    m.a = a * cos + c * sin;
+    m.b = b * cos + d * sin;
+    m.c = -a * sin + c * cos;
+    m.d = -b * sin + d * cos;
+    this.rec('rotate', [angle]);
   }
   fill(): void {
     this.rec('fill', []);
@@ -77,8 +134,8 @@ class FakeCtx {
   drawImage(...a: unknown[]): void {
     this.rec('drawImage', a);
   }
-  getTransform(): unknown {
-    return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  getTransform(): Matrix {
+    return { ...this.matrix };
   }
 
   draws(): CtxCall[] {
@@ -155,6 +212,7 @@ class FakeSnapshotCanvas {
 
 let videoDurations = new Map<string, number>();
 let failedVideos = new Set<string>();
+let emptyVideoDims = new Set<string>();
 let createdVideos = new Map<string, FakeVideo[]>();
 
 class FakeVideo {
@@ -167,6 +225,12 @@ class FakeVideo {
   defaultMuted = false;
   playsInline = false;
   preload = '';
+  loop = false;
+  paused = true;
+  ended = false;
+  playCalls = 0;
+  pauseCalls = 0;
+  playRejects = false;
   tabIndex = 0;
   style = { cssText: '' };
   removed = false;
@@ -200,12 +264,11 @@ class FakeVideo {
     return this._cur;
   }
   set currentTime(t: number) {
-    if (this.readyState < 1) {
-      this._cur = t;
-      return;
-    }
+    // Как в браузере: позиция обновляется сразу, а готового кадра во время seek нет.
+    this._cur = t;
+    if (this.readyState < 1) return;
     this.seeking = true;
-    // Как в браузере: пока идёт seek, готового кадра нет (readyState падает до HAVE_METADATA).
+    // Пока идёт seek, readyState падает до HAVE_METADATA.
     this.readyState = 1;
     this.seekCalls += 1;
     this.activeSeeks += 1;
@@ -256,6 +319,10 @@ class FakeVideo {
         return;
       }
       this._duration = videoDurations.get(url) ?? 4;
+      if (emptyVideoDims.has(url)) {
+        this.videoWidth = 0;
+        this.videoHeight = 0;
+      }
       this.readyState = 1;
       this.emit('loadedmetadata');
       // Обычная предзагрузка первого кадра (если не начат seek).
@@ -267,8 +334,22 @@ class FakeVideo {
       }, 4);
     }, 2);
   }
+  play(): Promise<void> {
+    this.playCalls += 1;
+    if (this.playRejects) {
+      return Promise.reject(new Error('NotAllowedError'));
+    }
+    this.paused = false;
+    this.ended = false;
+    return Promise.resolve();
+  }
   pause(): void {
-    /* noop */
+    this.pauseCalls += 1;
+    this.paused = true;
+  }
+  /** Подвинуть позицию, как будто видео играет (без события seek). */
+  advance(dt: number): void {
+    this._cur += dt;
   }
   remove(): void {
     this.removed = true;
@@ -315,6 +396,7 @@ beforeEach(() => {
   createdImages = new Map();
   videoDurations = new Map();
   failedVideos = new Set();
+  emptyVideoDims = new Set();
   createdVideos = new Map();
   lastPageCtx = null;
 });
@@ -366,10 +448,13 @@ function vidAsset(id: string, url: string, w = 640, h = 360, duration = 4): Medi
   return { id, name: id, kind: 'video', url, width: w, height: h, duration };
 }
 
-async function draw(project: Project, scene: SceneFrame, w: number, h: number, preview = false): Promise<FakeCtx> {
+type DrawOpts = boolean | { preview?: boolean; playing?: boolean };
+
+async function draw(project: Project, scene: SceneFrame, w: number, h: number, opts: DrawOpts = {}): Promise<FakeCtx> {
   const ctx = new FakeCtx();
   lastPageCtx = ctx;
-  await renderScene(ctx as unknown as CanvasRenderingContext2D, project, scene, w, h, preview ? { preview: true } : undefined);
+  const renderOpts = typeof opts === 'boolean' ? (opts ? { preview: true } : undefined) : opts;
+  await renderScene(ctx as unknown as CanvasRenderingContext2D, project, scene, w, h, renderOpts);
   return ctx;
 }
 
@@ -461,14 +546,15 @@ describe('renderScene: фон, вписывание холста и медиа',
     expect(d[0].args.slice(1)).toEqual([-3200, -900, 3600, 1800]);
 
     clearMediaCache();
-    // zoom < 1 трактуется как 1.
+    // zoom < 1 теперь допустим: cover-база 1800×900 × 0.2 = 360×180 (меньше ячейки 400×900),
+    // картинка центрируется: dx = 200 - 180 = 20, dy = 450 - 90 = 360.
     const scene3 = makeScene({
       ...base,
       cells: [makeCell({ mediaId: 'img3', w: 0.5, crop: { zoom: 0.2, offsetX: 0, offsetY: 0 } })],
     });
     const ctx3 = await draw(project, scene3, 800, 900);
     d = ctx3.draws();
-    expect(d[0].args.slice(1)).toEqual([-700, 0, 1800, 900]);
+    expect(d[0].args.slice(1)).toEqual([20, 360, 360, 180]);
   });
 
   it('пропускает ячейки без медиа, с opacity <= 0.002 и рисует в порядке z', async () => {
@@ -881,6 +967,36 @@ describe('renderScene: видео', () => {
 // ---------------------------------------------------------------------------
 
 describe('renderScene: интеграция с реальным доменом', () => {
+  it('все SVG-формы из BUILTIN_SHAPE_PATHS (включая diamond/hexagon/triangle/leaf/flower) подхватываются без хардкода', async () => {
+    imageSpecs.set('u', { w: 10, h: 10 });
+    const project = makeProject([imgAsset('img1', 'u')], { frameAspect: 1 });
+    const svgKinds = (Object.keys(BUILTIN_SHAPE_PATHS) as ShapeKind[]).filter(
+      (k) => BUILTIN_SHAPE_PATHS[k]?.d,
+    );
+    expect(svgKinds.length).toBeGreaterThanOrEqual(9);
+    for (const kind of ['diamond', 'hexagon', 'triangle', 'leaf', 'flower'] as ShapeKind[]) {
+      expect(svgKinds).toContain(kind);
+    }
+    // Ячейка 400×300 внутри кадра 800×800 (canvasAspect 1) → viewBox растягивается на 400×300.
+    for (const kind of svgKinds) {
+      clearMediaCache();
+      const def = BUILTIN_SHAPE_PATHS[kind]!;
+      const scene = makeScene({
+        canvasAspect: 1,
+        cells: [makeCell({ w: 0.5, h: 0.375, shape: { kind } })],
+      });
+      const ctx = await draw(project, scene, 800, 800);
+      expect(ctx.draws()).toHaveLength(1);
+      const clipCall = ctx.calls.find((c) => c.method === 'clip' && c.args.length === 1);
+      expect(clipCall, `clip(Path2D) для формы ${kind}`).toBeTruthy();
+      expect((clipCall?.args[0] as FakePath2D).d).toBe(def.d);
+      const scaleCall = ctx.calls.find((c) => c.method === 'scale');
+      const vb = def.viewBox;
+      expect(scaleCall?.args[0]).toBeCloseTo(400 / vb[2], 6);
+      expect(scaleCall?.args[1]).toBeCloseTo(300 / vb[3], 6);
+    }
+  });
+
   it('рисует сцены с разными пресетами, формами и аспектами без ошибок и NaN', async () => {
     imageSpecs.set('u1', { w: 800, h: 600 });
     imageSpecs.set('u2', { w: 600, h: 900 });
@@ -978,5 +1094,761 @@ describe('renderScene: интеграция с реальным доменом',
         expect(ctx.calls.some((c) => c.method === 'clip' && c.args[0] instanceof FakePath2D)).toBe(true);
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Режимы заполнения (cover / contain / stretch) и zoom < 1
+// ---------------------------------------------------------------------------
+
+type CropWithMode = { zoom: number; offsetX: number; offsetY: number; mode?: string };
+
+/** CropState с опциональным mode (домен может ещё не знать про поле — читаем структурно). */
+function cropOf(zoom: number, offsetX = 0, offsetY = 0, mode?: string): SceneCell['crop'] {
+  const c: CropWithMode = { zoom, offsetX, offsetY };
+  if (mode !== undefined) c.mode = mode;
+  return c as unknown as SceneCell['crop'];
+}
+
+describe('renderScene: режимы заполнения и zoom < 1', () => {
+  // Кадр 800×800, canvasAspect 1, ячейка 0.5×0.5 в (0,0) → 400×400; изображение 200×100.
+  async function cellDraw(crop: SceneCell['crop']): Promise<number[]> {
+    imageSpecs.set('fill', { w: 200, h: 100 });
+    const project = makeProject([imgAsset('img1', 'fill', 200, 100)], { frameAspect: 1 });
+    const scene = makeScene({
+      canvasAspect: 1,
+      cells: [makeCell({ w: 0.5, h: 0.5, crop })],
+    });
+    const ctx = await draw(project, scene, 800, 800);
+    const draws = ctx.draws();
+    expect(draws).toHaveLength(1);
+    expect(draws[0].args[0]).toBeInstanceOf(FakeImage);
+    return draws[0].args.slice(1) as number[];
+  }
+
+  it('cover (режим по умолчанию): zoom < 1 уменьшает картинку; сдвиг ограничен стенами ячейки', async () => {
+    // cover-база 200×100 → 800×400; zoom 0.25 → 200×100, по центру ячейки 400×400: dx=100, dy=150.
+    expect(await cellDraw(cropOf(0.25))).toEqual([100, 150, 200, 100]);
+    // offsetX=1 ограничивается 0.25 → правый край картинки у правого края ячейки (dx=200).
+    // offsetY=10 ограничивается 0.375 → нижний край у нижнего края ячейки (dy=300).
+    expect(await cellDraw(cropOf(0.25, 1, 10))).toEqual([200, 300, 200, 100]);
+    // Отрицательные смещения так же ограничиваются: картинка остаётся полностью внутри ячейки.
+    expect(await cellDraw(cropOf(0.25, -99, -99))).toEqual([0, 0, 200, 100]);
+    // Без mode (или mode='cover') — прежний cover: zoom 1 → 800×400, dx = 200 - 400 = -200.
+    expect(await cellDraw(cropOf(1))).toEqual([-200, 0, 800, 400]);
+    expect(await cellDraw(cropOf(1, 0, 0, 'cover'))).toEqual([-200, 0, 800, 400]);
+    // Неизвестный режим трактуется как cover; нулевой/отрицательный zoom — как 1.
+    expect(await cellDraw(cropOf(1, 0, 0, 'unknown-mode'))).toEqual([-200, 0, 800, 400]);
+    expect(await cellDraw(cropOf(0))).toEqual([-200, 0, 800, 400]);
+  });
+
+  it('cover zoom 0.5: по ширине картинка ещё покрывает ячейку, по высоте — меньше', async () => {
+    // drawW=400, drawH=200 → сдвиг по X невозможен (0), по Y — ±(|400-200|/2)/400 = ±0.25.
+    expect(await cellDraw(cropOf(0.5))).toEqual([0, 100, 400, 200]);
+    expect(await cellDraw(cropOf(0.5, 1, -5))).toEqual([0, 0, 400, 200]);
+    expect(await cellDraw(cropOf(0.5, -1, 5))).toEqual([0, 200, 400, 200]);
+  });
+
+  it('contain: вписывает медиа целиком, центрирует и позволяет двигать в пределах ячейки', async () => {
+    // contain zoom 1: baseScale = min(400/200, 400/100) = 2 → 400×200, центр: dy = 200 - 100 = 100.
+    expect(await cellDraw(cropOf(1, 0, 0, 'contain'))).toEqual([0, 100, 400, 200]);
+    // offsetY=1 → сдвиг 0.25 → dy=200 (нижний край у нижнего края ячейки); по X сдвига нет.
+    expect(await cellDraw(cropOf(1, 1, 1, 'contain'))).toEqual([0, 200, 400, 200]);
+    expect(await cellDraw(cropOf(1, -5, -5, 'contain'))).toEqual([0, 0, 400, 200]);
+    // contain zoom 0.5 → 200×100; сдвиг ±0.25 по X и ±0.375 по Y.
+    expect(await cellDraw(cropOf(0.5, 0, 0, 'contain'))).toEqual([100, 150, 200, 100]);
+    expect(await cellDraw(cropOf(0.5, 1, -1, 'contain'))).toEqual([200, 0, 200, 100]);
+    expect(await cellDraw(cropOf(0.5, -1, 1, 'contain'))).toEqual([0, 300, 200, 100]);
+    // contain zoom 2 → 800×400: картинка больше ячейки, доступна панорама ±0.5 по X.
+    expect(await cellDraw(cropOf(2, 0, 0, 'contain'))).toEqual([-200, 0, 800, 400]);
+    expect(await cellDraw(cropOf(2, 1, 0, 'contain'))).toEqual([0, 0, 800, 400]);
+    expect(await cellDraw(cropOf(2, -1, 0, 'contain'))).toEqual([-400, 0, 800, 400]);
+  });
+
+  it('stretch: растягивает непропорционально на всю ячейку; zoom масштабирует от размеров ячейки', async () => {
+    // stretch zoom 1 → ровно 400×400; сдвиг невозможен (|400-400|/2 = 0).
+    expect(await cellDraw(cropOf(1, 0, 0, 'stretch'))).toEqual([0, 0, 400, 400]);
+    expect(await cellDraw(cropOf(1, 5, -5, 'stretch'))).toEqual([0, 0, 400, 400]);
+    // stretch zoom 0.5 → 200×200: центр (100,100), сдвиг ±0.25.
+    expect(await cellDraw(cropOf(0.5, 0, 0, 'stretch'))).toEqual([100, 100, 200, 200]);
+    expect(await cellDraw(cropOf(0.5, 1, -1, 'stretch'))).toEqual([200, 0, 200, 200]);
+    expect(await cellDraw(cropOf(0.5, -1, 1, 'stretch'))).toEqual([0, 200, 200, 200]);
+    // stretch zoom 2 → 800×800, сдвиг ±0.5: offset (1,1) ставит левый верхний угол в (0,0).
+    expect(await cellDraw(cropOf(2, 1, 1, 'stretch'))).toEqual([0, 0, 800, 800]);
+  });
+
+  it('видео: размеры из videoWidth/videoHeight, а при 0 — из asset.width/height; contain работает и для видео', async () => {
+    videoDurations.set('zero', 4);
+    emptyVideoDims.add('zero');
+    const project = makeProject([vidAsset('v', 'zero', 200, 100, 4)], { frameAspect: 1 });
+    const sceneAt = (time: number) =>
+      makeScene({
+        canvasAspect: 1,
+        time,
+        background: '#fff',
+        cells: [makeCell({ mediaId: 'v', w: 0.5, h: 0.5, crop: cropOf(1, 0, 0, 'contain') })],
+      });
+    const ctx = await draw(project, sceneAt(0), 800, 800);
+    const video = createdVideos.get('zero')![0];
+    expect(video.videoWidth).toBe(0);
+    expect(video.videoHeight).toBe(0);
+    // Ячейка 400×400 в (0,0); contain 200×100 (из asset) → 400×200 по центру: dx=0, dy=100.
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(ctx.draws()[0].args.slice(1)).toEqual([0, 100, 400, 200]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live Photo (asset.live): still при time <= 0.001, видео-часть при time > 0.001
+// ---------------------------------------------------------------------------
+
+function liveAsset(
+  id: string,
+  stillUrl: string,
+  videoUrl: string,
+  opts: { stillW?: number; stillH?: number; duration?: number; source?: 'ios' | 'android' } = {},
+): MediaAsset {
+  const live: NonNullable<MediaAsset['live']> = {
+    videoUrl,
+    source: opts.source ?? 'ios',
+  };
+  if (opts.duration !== undefined) live.duration = opts.duration;
+  return {
+    id,
+    name: id,
+    kind: 'image',
+    url: stillUrl,
+    width: opts.stillW ?? 200,
+    height: opts.stillH ?? 100,
+    live,
+  };
+}
+
+describe('renderScene: Live Photo (asset.live)', () => {
+  // Кадр 1280×720 (16:9), canvasAspect 16:9, ячейка во весь холст.
+  const liveSceneAt = (time: number) =>
+    makeScene({ canvasAspect: 16 / 9, time, cells: [makeCell({ mediaId: 'live' })] });
+  const stillArgs = [-80, 0, 1440, 720]; // still 200×100 cover в 1280×720: 1440×720, dx = 640 - 720
+  const videoArgs = [0, 0, 1280, 720]; // видео 640×360 cover в 1280×720
+
+  it('time=0 и 0.001 — статичный кадр (Image); time>0.001 — движущаяся часть (video) с точным seek', async () => {
+    imageSpecs.set('still', { w: 200, h: 100 });
+    videoDurations.set('motion', 4);
+    const asset = liveAsset('live', 'still', 'motion', { duration: 2 });
+    const project = makeProject([asset], { frameAspect: 16 / 9 });
+
+    let ctx = await draw(project, liveSceneAt(0), 1280, 720);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBeInstanceOf(FakeImage);
+    expect(ctx.draws()[0].args.slice(1)).toEqual(stillArgs);
+    expect(createdImages.get('still')).toHaveLength(1);
+    expect(createdVideos.get('motion')).toBeUndefined(); // видео-часть ещё не создана
+
+    // Ровно на пороге 0.001 — всё ещё статичный кадр.
+    ctx = await draw(project, liveSceneAt(0.001), 1280, 720);
+    expect(ctx.draws()[0].args[0]).toBeInstanceOf(FakeImage);
+    expect(createdVideos.get('motion')).toBeUndefined();
+
+    // Чуть больше порога — движущаяся часть как видео.
+    ctx = await draw(project, liveSceneAt(0.002), 1280, 720);
+    const video = createdVideos.get('motion')![0];
+    expect(video).toBeTruthy();
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(ctx.draws()[0].args.slice(1)).toEqual(videoArgs);
+    expect(Math.abs(video.currentTime - 0.002)).toBeLessThanOrEqual(0.03);
+
+    // Экспортный кадр t=1.25: точный seek (1.25 % 2 = 1.25), источник — видео.
+    ctx = await draw(project, liveSceneAt(1.25), 1280, 720);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(1.25, 5);
+    expect(video.paused).toBe(true); // экспорт всегда ставит видео на паузу
+  });
+
+  it('длительность: asset.live.duration важнее длительности клипа; без неё — длительность видео', async () => {
+    imageSpecs.set('stillA', { w: 200, h: 100 });
+    imageSpecs.set('stillB', { w: 200, h: 100 });
+    videoDurations.set('motionA', 4);
+    videoDurations.set('motionB', 4);
+
+    // live.duration = 2 при длительности клипа 4: 2.5 % 2 = 0.5 (а не 2.5).
+    const pA = makeProject([liveAsset('liveA', 'stillA', 'motionA', { duration: 2 })], { frameAspect: 16 / 9 });
+    let ctx = await draw(
+      pA,
+      makeScene({ canvasAspect: 16 / 9, time: 2.5, cells: [makeCell({ mediaId: 'liveA' })] }),
+      1280,
+      720,
+    );
+    let video = createdVideos.get('motionA')![0];
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(0.5, 5);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+
+    // Без live.duration: 5.0 % 4 = 1.0.
+    const pB = makeProject([liveAsset('liveB', 'stillB', 'motionB')], { frameAspect: 16 / 9 });
+    ctx = await draw(
+      pB,
+      makeScene({ canvasAspect: 16 / 9, time: 5.0, cells: [makeCell({ mediaId: 'liveB' })] }),
+      1280,
+      720,
+    );
+    video = createdVideos.get('motionB')![0];
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(1.0, 5);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+  });
+
+  it('превью Live-движения: фоновый seek, снимок во время seek и возврат к видео', async () => {
+    imageSpecs.set('stillC', { w: 200, h: 100 });
+    videoDurations.set('motionC', 4);
+    const asset = liveAsset('live', 'stillC', 'motionC', { duration: 2 });
+    const project = makeProject([asset], { frameAspect: 16 / 9 });
+
+    // Экспорт на t=0.5 → видео-часть на позиции 0.5.
+    await draw(project, liveSceneAt(0.5), 1280, 720);
+    const video = createdVideos.get('motionC')![0];
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(0.5, 5);
+
+    // Паузное превью на t=1.5 (target = 1.5 % 2): сразу рисует готовый кадр, seek — в фоне.
+    const t0 = performance.now();
+    let ctx = await draw(project, liveSceneAt(1.5), 1280, 720, true);
+    expect(performance.now() - t0).toBeLessThan(SEEK_DELAY_MS / 2);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.seekCalls).toBe(1); // seek отложен на следующий тик
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(video.seekCalls).toBe(2);
+    expect(video.currentTime).toBeCloseTo(1.5, 5);
+    expect(video.readyState).toBe(1);
+    // Во время seek превью рисует снимок последнего кадра, а не плейсхолдер.
+    ctx = await draw(project, liveSceneAt(1.5), 1280, 720, true);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBeInstanceOf(FakeSnapshotCanvas);
+    expect(ctx.calls.some((c) => c.method === 'fillRect' && c.fillStyle === '#26262b')).toBe(false);
+
+    await new Promise((r) => setTimeout(r, SEEK_DELAY_MS + 20));
+    ctx = await draw(project, liveSceneAt(1.5), 1280, 720, true);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.currentTime).toBeCloseTo(1.5, 5);
+    expect(video.seekCalls).toBe(2);
+  });
+
+  it('playing: Live-движение запускается через play() и не ищет кадр на каждом кадре; still при t=0 остаётся картинкой', async () => {
+    imageSpecs.set('stillD', { w: 200, h: 100 });
+    videoDurations.set('motionD', 4);
+    const asset = liveAsset('live', 'stillD', 'motionD', { duration: 2 });
+    const project = makeProject([asset], { frameAspect: 16 / 9 });
+
+    // t = 0 в playback-режиме: статичный кадр (Image), видео-часть не создаётся и не играет.
+    let ctx = await draw(project, liveSceneAt(0), 1280, 720, { playing: true });
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBeInstanceOf(FakeImage);
+    expect(createdVideos.get('motionD')).toBeUndefined();
+
+    // Подготовим видео-часть экспортом на t=0.5 → позиция 0.5, пауза.
+    await draw(project, liveSceneAt(0.5), 1280, 720);
+    const video = createdVideos.get('motionD')![0];
+    expect(video.seekCalls).toBe(1);
+    expect(video.paused).toBe(true);
+
+    // Playback на том же времени: play(), loop=true, без нового seek.
+    ctx = await draw(project, liveSceneAt(0.5), 1280, 720, { playing: true });
+    expect(video.playCalls).toBe(1);
+    expect(video.paused).toBe(false);
+    expect(video.loop).toBe(true);
+    expect(video.seekCalls).toBe(1);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+
+    // Небольшой сдвиг таймлайна (0.1 c ≤ 0.25) — без seek и без повторного play().
+    ctx = await draw(project, liveSceneAt(0.6), 1280, 720, { playing: true });
+    expect(video.seekCalls).toBe(1);
+    expect(video.playCalls).toBe(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+
+    // Расхождение 0.7 c > 0.25 — позиция подтягивается одним seek (target = 1.2 % 2 = 1.2).
+    ctx = await draw(project, liveSceneAt(1.2), 1280, 720, { playing: true });
+    expect(video.seekCalls).toBe(2);
+    expect(video.currentTime).toBeCloseTo(1.2, 5);
+    expect(ctx.draws()).toHaveLength(0); // во время seek — плейсхолдер (снимка у этого видео ещё нет)
+    await new Promise((r) => setTimeout(r, SEEK_DELAY_MS + 20));
+    ctx = await draw(project, liveSceneAt(1.2), 1280, 720, { playing: true });
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.playCalls).toBe(1); // уже играет — повторный play() не нужен
+    expect(video.seekCalls).toBe(2);
+
+    // Видео всё ещё играет после playback. Экспорт статичного кадра при t=0 (still)
+    // тоже обязан поставить кэшированное live-видео на паузу.
+    ctx = await draw(project, liveSceneAt(1.2), 1280, 720, { playing: true });
+    expect(video.paused).toBe(false);
+    ctx = await draw(project, liveSceneAt(0), 1280, 720);
+    expect(video.paused).toBe(true);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBeInstanceOf(FakeImage);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Плавное воспроизведение (opts.playing)
+// ---------------------------------------------------------------------------
+
+describe('renderScene: режим воспроизведения (playing)', () => {
+  // Кадр 1280×720 (16:9), canvasAspect 16:9, ячейка во весь холст; видео 640×360.
+  const videoSceneAt = (time: number) =>
+    makeScene({ canvasAspect: 16 / 9, time, cells: [makeCell({ mediaId: 'v' })] });
+
+  it('запускает видео через play(), ставит loop/muted, не делает seek на каждом кадре', async () => {
+    videoDurations.set('p1', 4);
+    const project = makeProject([vidAsset('v', 'p1', 640, 360, 4)], { frameAspect: 16 / 9 });
+
+    // Подготовим видео экспортом t=0 (пауза; кадр уже на позиции 0, seek не нужен).
+    await draw(project, videoSceneAt(0), 1280, 720);
+    const video = createdVideos.get('p1')![0];
+    expect(video.seekCalls).toBe(0);
+    expect(video.paused).toBe(true);
+
+    // Первый playback-кадр: play(), loop=true, muted, без seek.
+    let ctx = await draw(project, videoSceneAt(0), 1280, 720, { playing: true });
+    expect(video.playCalls).toBe(1);
+    expect(video.paused).toBe(false);
+    expect(video.loop).toBe(true);
+    expect(video.muted).toBe(true);
+    expect(video.seekCalls).toBe(0);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+
+    // Несколько кадров подряд с расхождением < 0.25 c — без seek и без повторного play().
+    for (const t of [0.016, 0.1, 0.2]) {
+      ctx = await draw(project, videoSceneAt(t), 1280, 720, { playing: true });
+      expect(ctx.draws()).toHaveLength(1);
+      expect(ctx.draws()[0].args[0]).toBe(video);
+    }
+    expect(video.seekCalls).toBe(0);
+    expect(video.playCalls).toBe(1);
+
+    // Расхождение 0.3 c > 0.25 — позиция подтягивается (один seek); пока идёт seek, кадра нет.
+    ctx = await draw(project, videoSceneAt(0.3), 1280, 720, { playing: true });
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(0.3, 6);
+    expect(ctx.draws()).toHaveLength(0);
+    expect(ctx.calls.some((c) => c.method === 'fillRect' && c.fillStyle === '#26262b')).toBe(true);
+
+    await new Promise((r) => setTimeout(r, SEEK_DELAY_MS + 10));
+    ctx = await draw(project, videoSceneAt(0.3), 1280, 720, { playing: true });
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.playCalls).toBe(1); // видео уже играет — повторный play() не нужен
+    expect(video.seekCalls).toBe(1);
+  });
+
+  it('зацикливание: у стыка конца и начала клипа расхождение считается по кругу — лишнего seek нет', async () => {
+    videoDurations.set('wrap', 4);
+    const project = makeProject([vidAsset('v', 'wrap', 640, 360, 4)], { frameAspect: 16 / 9 });
+    await draw(project, videoSceneAt(0), 1280, 720);
+    const video = createdVideos.get('wrap')![0];
+    let ctx = await draw(project, videoSceneAt(0), 1280, 720, { playing: true });
+    expect(video.paused).toBe(false);
+    expect(ctx.draws()).toHaveLength(1);
+
+    // Видео «доиграло» до 3.98 c, таймлайн перешёл на 4.02 c → target 0.02 c.
+    // Круговое расхождение = 0.04 c ≤ 0.25 → seek не нужен.
+    video.advance(3.98);
+    ctx = await draw(project, videoSceneAt(4.02), 1280, 720, { playing: true });
+    expect(video.currentTime).toBeCloseTo(3.98, 5);
+    expect(video.seekCalls).toBe(0);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+
+    // А расхождение 0.52 c по кругу (4.28 → target 0.8) уже подтягивается.
+    video.advance(0.3);
+    ctx = await draw(project, videoSceneAt(4.8), 1280, 720, { playing: true });
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(0.8, 5);
+  });
+
+  it('две ячейки с одним видео — один video-элемент, синхронизация один раз за кадр', async () => {
+    videoDurations.set('shared', 4);
+    const project = makeProject([vidAsset('v', 'shared', 640, 360, 4)], { frameAspect: 1 });
+    const cells = [
+      makeCell({ cellId: 'a', mediaId: 'v', x: 0, y: 0, w: 0.5, h: 1 }),
+      makeCell({ cellId: 'b', mediaId: 'v', x: 0.5, y: 0, w: 0.5, h: 1 }),
+    ];
+    const sceneAt = (time: number) => makeScene({ canvasAspect: 1, time, background: '#fff', cells });
+    await draw(project, sceneAt(0), 800, 800);
+    const video = createdVideos.get('shared')![0];
+    expect(createdVideos.get('shared')).toHaveLength(1);
+    expect(video.seekCalls).toBe(0);
+
+    const ctx = await draw(project, sceneAt(0), 800, 800, { playing: true });
+    expect(createdVideos.get('shared')).toHaveLength(1);
+    expect(video.playCalls).toBe(1); // play() вызван один раз, а не на каждую ячейку
+    expect(video.paused).toBe(false);
+    expect(video.seekCalls).toBe(0);
+    const draws = ctx.draws();
+    expect(draws).toHaveLength(2);
+    expect(draws[0].args[0]).toBe(video);
+    expect(draws[1].args[0]).toBe(video);
+  });
+
+  it('паузное превью ставит видео на паузу после playback; экспорт — pause() и точный seek', async () => {
+    videoDurations.set('pause', 4);
+    const project = makeProject([vidAsset('v', 'pause', 640, 360, 4)], { frameAspect: 16 / 9 });
+    await draw(project, videoSceneAt(0), 1280, 720);
+    const video = createdVideos.get('pause')![0];
+    const pauseCallsAfterExport = video.pauseCalls;
+
+    // Playback: видео играет.
+    let ctx = await draw(project, videoSceneAt(0), 1280, 720, { playing: true });
+    expect(video.paused).toBe(false);
+    expect(video.loop).toBe(true);
+    expect(ctx.draws()).toHaveLength(1);
+
+    // Паузное превью: все кэшированные видео ставятся на паузу, loop снимается.
+    ctx = await draw(project, videoSceneAt(0.02), 1280, 720, { preview: true });
+    expect(video.paused).toBe(true);
+    expect(video.loop).toBe(false);
+    expect(video.pauseCalls).toBeGreaterThan(pauseCallsAfterExport);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.seekCalls).toBe(0); // |0 - 0.02| ≤ 0.05 — фоновый seek не нужен
+
+    // Снова playback: paused=false у видео → play() вызывается повторно.
+    ctx = await draw(project, videoSceneAt(0.02), 1280, 720, { playing: true });
+    expect(video.paused).toBe(false);
+    expect(video.playCalls).toBe(2);
+    expect(video.seekCalls).toBe(0);
+    expect(ctx.draws()).toHaveLength(1);
+
+    // Экспорт: видео ставится на паузу и получает точный seek.
+    const pausesBefore = video.pauseCalls;
+    ctx = await draw(project, videoSceneAt(1.2), 1280, 720);
+    expect(video.paused).toBe(true);
+    expect(video.loop).toBe(false);
+    expect(video.pauseCalls).toBeGreaterThan(pausesBefore);
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(1.2, 5);
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+  });
+
+  it('не ждёт метаданные: пока их нет — плейсхолдер и запрос play(), затем рисует видео без seek', async () => {
+    videoDurations.set('fresh', 4);
+    const project = makeProject([vidAsset('v', 'fresh', 640, 360, 4)], { frameAspect: 16 / 9 });
+
+    const t0 = performance.now();
+    let ctx = await draw(project, videoSceneAt(0.1), 1280, 720, { playing: true });
+    expect(performance.now() - t0).toBeLessThan(25);
+    const video = createdVideos.get('fresh')![0];
+    expect(ctx.draws()).toHaveLength(0);
+    expect(ctx.calls.some((c) => c.method === 'fillRect' && c.fillStyle === '#26262b')).toBe(true);
+    expect(video.playCalls).toBe(1); // play() запрошен сразу, не дожидаясь метаданных
+
+    // Метаданные и первый кадр подъехали — следующий playback-кадр рисует видео без seek.
+    await new Promise((r) => setTimeout(r, 30));
+    ctx = await draw(project, videoSceneAt(0.1), 1280, 720, { playing: true });
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(video);
+    expect(video.playCalls).toBe(1); // видео уже играет
+    expect(video.seekCalls).toBe(0); // расхождение 0.1 c ≤ 0.25 — позиция не подтягивается
+  });
+
+  it('видео, выпавшее из кадра (скрытая ячейка), ставится на паузу', async () => {
+    videoDurations.set('va', 4);
+    videoDurations.set('vb', 4);
+    const project = makeProject(
+      [vidAsset('a', 'va', 640, 360, 4), vidAsset('b', 'vb', 640, 360, 4)],
+      { frameAspect: 1 },
+    );
+    const cellA = makeCell({ cellId: 'ca', mediaId: 'a', x: 0, y: 0, w: 1, h: 1 });
+    const cellB = makeCell({ cellId: 'cb', mediaId: 'b', x: 0, y: 0, w: 1, h: 1 });
+    const both = (time: number) => makeScene({ canvasAspect: 1, time, background: '#fff', cells: [cellA, cellB] });
+    const onlyA = (time: number) => makeScene({ canvasAspect: 1, time, background: '#fff', cells: [cellA] });
+    await draw(project, both(0), 800, 800);
+    const va = createdVideos.get('va')![0];
+    const vb = createdVideos.get('vb')![0];
+
+    let ctx = await draw(project, both(0), 800, 800, { playing: true });
+    expect(va.paused).toBe(false);
+    expect(vb.paused).toBe(false);
+    expect(ctx.draws()).toHaveLength(2);
+
+    ctx = await draw(project, onlyA(0.016), 800, 800, { playing: true });
+    expect(va.paused).toBe(false); // продолжает играть
+    expect(vb.paused).toBe(true); // выпало из кадра — на паузе
+    expect(ctx.draws()).toHaveLength(1);
+    expect(ctx.draws()[0].args[0]).toBe(va);
+  });
+
+  it('отклонённый play() (автоплей запрещён) не ломает рендер', async () => {
+    videoDurations.set('deny', 4);
+    const project = makeProject([vidAsset('v', 'deny', 640, 360, 4)], { frameAspect: 16 / 9 });
+    await draw(project, videoSceneAt(0), 1280, 720);
+    const video = createdVideos.get('deny')![0];
+    video.playRejects = true;
+    const ctx = await draw(project, videoSceneAt(0), 1280, 720, { playing: true });
+    expect(video.playCalls).toBe(1);
+    expect(video.paused).toBe(true); // play() отклонён — видео осталось на паузе
+    expect(ctx.draws()).toHaveLength(1); // но готовый кадр всё равно нарисован
+    expect(ctx.draws()[0].args[0]).toBe(video);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Поворот ячеек (SceneCell.rotation, градусы по часовой стрелке вокруг центра bbox)
+// ---------------------------------------------------------------------------
+
+function projectPoint(m: Matrix, x: number, y: number): { x: number; y: number } {
+  return { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f };
+}
+
+/** Экранный (device) bbox локального прямоугольника после матрицы m. */
+function deviceBBox(
+  m: Matrix,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): { minX: number; maxX: number; minY: number; maxY: number; width: number; height: number } {
+  const pts = [
+    projectPoint(m, x, y),
+    projectPoint(m, x + w, y),
+    projectPoint(m, x + w, y + h),
+    projectPoint(m, x, y + h),
+  ];
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  return { minX, maxX, minY, maxY, width: maxX - minX, height: maxY - minY };
+}
+
+function expectMatrix(m: Matrix, expected: Partial<Matrix>): void {
+  for (const key of ['a', 'b', 'c', 'd', 'e', 'f'] as const) {
+    if (expected[key] !== undefined) {
+      expect(m[key], `matrix.${key}`).toBeCloseTo(expected[key] as number, 9);
+    }
+  }
+}
+
+describe('renderScene: поворот ячеек (rotation)', () => {
+  // Кадр 800×800, canvasAspect 1; ячейка 0.5×0.25 в (0.25, 0.25) → 400×200 в (200,200), центр (400,300).
+  const rotCell = (over: Partial<SceneCell> = {}): SceneCell =>
+    makeCell({ cellId: 'cell', mediaId: 'img1', x: 0.25, y: 0.25, w: 0.5, h: 0.25, ...over });
+  const rotScene = (cells: SceneCell[], time = 0): SceneFrame =>
+    makeScene({ canvasAspect: 1, time, background: '#101014', cells });
+
+  it('rotation=90: ячейка 2:1 поворачивается вокруг центра в вертикальный bbox; клип, медиа и соседняя ячейка корректны', async () => {
+    imageSpecs.set('rot1', { w: 200, h: 100 });
+    const project = makeProject([imgAsset('img1', 'rot1', 200, 100)], { frameAspect: 1 });
+    // Вторая ячейка — обычная (без поворота), внизу слева.
+    const plain = rotCell({ cellId: 'plain', x: 0, y: 0.75, w: 0.5, h: 0.25, rotation: 0 });
+
+    const ctx = await draw(project, rotScene([rotCell({ rotation: 90 }), plain]), 800, 800);
+    const draws = ctx.draws();
+    expect(draws).toHaveLength(2);
+
+    // 1) Повёрнутая ячейка рисуется в локальных координатах (0,0,400,200).
+    expect(draws[0].args.slice(1)).toEqual([0, 0, 400, 200]);
+    // Матрица: translate(400,300) → rotate(π/2) → translate(-200,-100).
+    const m = draws[0].matrix;
+    expectMatrix(m, { a: 0, b: 1, c: -1, d: 0, e: 500, f: 100 });
+    // В экранных координатах локальный прямоугольник 400×200 стал вертикальным 200×400:
+    // x 300..500, y 100..500 — вокруг центра (400,300), позиция/размер ячейки не сместились.
+    const bbox = deviceBBox(m, 0, 0, 400, 200);
+    expect(bbox.minX).toBeCloseTo(300, 6);
+    expect(bbox.maxX).toBeCloseTo(500, 6);
+    expect(bbox.minY).toBeCloseTo(100, 6);
+    expect(bbox.maxY).toBeCloseTo(500, 6);
+    expect(bbox.width).toBeCloseTo(200, 6);
+    expect(bbox.height).toBeCloseTo(400, 6);
+    // По часовой стрелке: локальный левый верхний угол (0,0) → правый верхний (500,100).
+    const tl = projectPoint(m, 0, 0);
+    expect(tl.x).toBeCloseTo(500, 6);
+    expect(tl.y).toBeCloseTo(100, 6);
+
+    // Клип формы (rect) применён под повёрнутой матрицей: локальный rect (0,0,400,200).
+    const clipRectCall = ctx.calls.find(
+      (c) => c.method === 'rect' && c.args[2] === 400 && c.args[3] === 200,
+    );
+    expect(clipRectCall?.args).toEqual([0, 0, 400, 200]);
+    expectMatrix(clipRectCall!.matrix, { a: 0, b: 1, c: -1, d: 0, e: 500, f: 100 });
+
+    // Трансформации: ровно один rotate (π/2) и два translate (к центру и в локальные координаты).
+    const rotates = ctx.calls.filter((c) => c.method === 'rotate');
+    expect(rotates).toHaveLength(1);
+    expect(rotates[0].args[0]).toBeCloseTo(Math.PI / 2, 9);
+    expect(ctx.calls.filter((c) => c.method === 'translate').map((c) => c.args)).toEqual([
+      [400, 300],
+      [-200, -100],
+    ]);
+
+    // 2) Соседняя ячейка не затронута поворотом: абсолютные координаты, единичная матрица.
+    // Ячейка (0,600,400,200), изображение 200×100 → cover 2× → [0,600,400,200].
+    expect(draws[1].args.slice(1)).toEqual([0, 600, 400, 200]);
+    expect(draws[1].matrix).toEqual(IDENTITY);
+    // Стек save/restore сбалансирован, матрица после кадра — единичная.
+    expect(ctx.matrix).toEqual(IDENTITY);
+    expect(ctx.calls.filter((c) => c.method === 'save').length).toBe(
+      ctx.calls.filter((c) => c.method === 'restore').length,
+    );
+    // Глобальная прозрачность не утекла из повёрнутой ячейки.
+    expect(draws[1].alpha).toBe(1);
+  });
+
+  it('rotation=0 эквивалентна отсутствию поворота (как и 360°); rotation=180 переворачивает медиа, сохраняя bbox', async () => {
+    imageSpecs.set('rot2', { w: 200, h: 100 });
+    const project = makeProject([imgAsset('img1', 'rot2', 200, 100)], { frameAspect: 1 });
+
+    const ctxAbsent = await draw(project, rotScene([rotCell()]), 800, 800);
+    clearMediaCache();
+    const ctxZero = await draw(project, rotScene([rotCell({ rotation: 0 })]), 800, 800);
+
+    // rotation=0: единичная матрица, никаких rotate/translate, вызовы совпадают с вариантом без поля.
+    expect(ctxZero.draws()).toHaveLength(1);
+    // Без поворота ячейка рисуется в абсолютных координатах: (200,200,400,200).
+    expect(ctxZero.draws()[0].args.slice(1)).toEqual([200, 200, 400, 200]);
+    expect(ctxZero.draws()[0].matrix).toEqual(IDENTITY);
+    expect(ctxZero.calls.some((c) => c.method === 'rotate')).toBe(false);
+    expect(ctxZero.calls.some((c) => c.method === 'translate')).toBe(false);
+    const callShape = (c: FakeCtx) =>
+      c.calls.map((call) => [
+        call.method,
+        call.method === 'drawImage' ? call.args.slice(1) : call.args,
+      ]);
+    expect(callShape(ctxZero)).toEqual(callShape(ctxAbsent));
+
+    // 360° — эквивалент 0°: поворот не применяется.
+    clearMediaCache();
+    const ctx360 = await draw(project, rotScene([rotCell({ rotation: 360 })]), 800, 800);
+    expect(ctx360.calls.some((c) => c.method === 'rotate')).toBe(false);
+    expect(ctx360.draws()[0].matrix).toEqual(IDENTITY);
+    expect(ctx360.draws()[0].args.slice(1)).toEqual([200, 200, 400, 200]);
+
+    // rotation=180: (x,y) → (600 - x, 400 - y); bbox тот же, но картинка перевёрнута.
+    clearMediaCache();
+    const ctx180 = await draw(project, rotScene([rotCell({ rotation: 180 })]), 800, 800);
+    const d180 = ctx180.draws()[0];
+    expect(d180.args.slice(1)).toEqual([0, 0, 400, 200]);
+    expectMatrix(d180.matrix, { a: -1, b: 0, c: 0, d: -1, e: 600, f: 400 });
+    const bbox = deviceBBox(d180.matrix, 0, 0, 400, 200);
+    expect(bbox.minX).toBeCloseTo(200, 6);
+    expect(bbox.maxX).toBeCloseTo(600, 6);
+    expect(bbox.minY).toBeCloseTo(200, 6);
+    expect(bbox.maxY).toBeCloseTo(400, 6);
+    // Локальный верхний левый угол (0,0) уходит в правый нижний (600,400); центр остаётся (400,300).
+    const tl = projectPoint(d180.matrix, 0, 0);
+    expect(tl.x).toBeCloseTo(600, 6);
+    expect(tl.y).toBeCloseTo(400, 6);
+    const center = projectPoint(d180.matrix, 200, 100);
+    expect(center.x).toBeCloseTo(400, 6);
+    expect(center.y).toBeCloseTo(300, 6);
+  });
+
+  it('rotation применяется к клипу формы (custom SVG, round), плейсхолдеру, Live Photo/видео и fill-режимам', async () => {
+    // --- (a) custom SVG-клип и медиа: путь и drawImage — под одной повёрнутой матрицей ---
+    imageSpecs.set('rot3', { w: 200, h: 100 });
+    const project = makeProject([imgAsset('img1', 'rot3', 200, 100)], { frameAspect: 1 });
+    const ctxSvg = await draw(
+      project,
+      rotScene([
+        rotCell({
+          rotation: 90,
+          shape: { kind: 'custom', path: 'M0 0 L100 0 L100 100 L0 100 Z', viewBox: [0, 0, 100, 100] },
+        }),
+      ]),
+      800,
+      800,
+    );
+    const pathClip = ctxSvg.calls.find((c) => c.method === 'clip' && c.args[0] instanceof FakePath2D)!;
+    expect(pathClip).toBeTruthy();
+    // Матрица клипа = поворот 90° ([0,1;-1,0;500,100]) × растяжение viewBox 100×100 на 400×200 (scale 4×2).
+    expectMatrix(pathClip.matrix, { a: 0, b: 4, c: -2, d: 0, e: 500, f: 100 });
+    // После клипа трансформация восстановлена к повёрнутой матрице ячейки — медиа рисуется под ней же.
+    expect(ctxSvg.draws()).toHaveLength(1);
+    expect(ctxSvg.draws()[0].args.slice(1)).toEqual([0, 0, 400, 200]);
+    expectMatrix(ctxSvg.draws()[0].matrix, { a: 0, b: 1, c: -1, d: 0, e: 500, f: 100 });
+
+    // --- (b) скруглённая форма (round) поворачивается вместе с ячейкой ---
+    clearMediaCache();
+    const ctxRound = await draw(
+      project,
+      rotScene([rotCell({ rotation: 90, shape: { kind: 'round', radius: 0.1 } })]),
+      800,
+      800,
+    );
+    const arcTo = ctxRound.calls.find((c) => c.method === 'arcTo')!;
+    expect(arcTo.args[4]).toBe(20); // min(400,200) * 0.1
+    expectMatrix(arcTo.matrix, { a: 0, b: 1, c: -1, d: 0, e: 500, f: 100 });
+    expect(ctxRound.draws()[0].args.slice(1)).toEqual([0, 0, 400, 200]);
+
+    // --- (c) плейсхолдер (ошибка загрузки) тоже рисуется повёрнутым ---
+    imageSpecs.set('broken-rot', 'error');
+    const brokenProject = makeProject([imgAsset('img1', 'broken-rot', 200, 100)], { frameAspect: 1 });
+    const ctxPh = await draw(brokenProject, rotScene([rotCell({ rotation: 90 })]), 800, 800);
+    expect(ctxPh.draws()).toHaveLength(0);
+    const dark = ctxPh.calls.find((c) => c.method === 'fillRect' && c.fillStyle === '#26262b')!;
+    expect(dark.args).toEqual([0, 0, 400, 200]);
+    const phBox = deviceBBox(dark.matrix, 0, 0, 400, 200);
+    expect(phBox.minX).toBeCloseTo(300, 6);
+    expect(phBox.maxX).toBeCloseTo(500, 6);
+    expect(phBox.minY).toBeCloseTo(100, 6);
+    expect(phBox.maxY).toBeCloseTo(500, 6);
+
+    // --- (d) Live Photo + rotation=270° + contain: still при t=0, точный кадр видео при t>0.001 ---
+    imageSpecs.set('rotStill', { w: 200, h: 200 });
+    videoDurations.set('rotMotion', 4);
+    const live = liveAsset('live', 'rotStill', 'rotMotion', { stillW: 200, stillH: 200, duration: 2 });
+    const liveProject = makeProject([live], { frameAspect: 1 });
+    const liveCell = (time: number): SceneFrame =>
+      makeScene({
+        canvasAspect: 1,
+        time,
+        background: '#101014',
+        cells: [rotCell({ mediaId: 'live', rotation: 270, crop: cropOf(1, 0, 0, 'contain') })],
+      });
+    // 270° по часовой: (x,y) → (300 + y, 500 - x); локальный прямоугольник становится вертикальным.
+    const m270 = { a: 0, b: -1, c: 1, d: 0, e: 300, f: 500 };
+
+    const ctxStill = await draw(liveProject, liveCell(0), 800, 800);
+    const stillDraw = ctxStill.draws()[0];
+    expect(stillDraw.args[0]).toBeInstanceOf(FakeImage);
+    // contain 200×200 в ячейке 400×200 → scale 1 → 200×200 по центру: локально (100, 0, 200, 200).
+    expect(stillDraw.args.slice(1)).toEqual([100, 0, 200, 200]);
+    expectMatrix(stillDraw.matrix, m270);
+    const stillBox = deviceBBox(stillDraw.matrix, 100, 0, 200, 200);
+    expect(stillBox.minX).toBeCloseTo(300, 6);
+    expect(stillBox.maxX).toBeCloseTo(500, 6);
+    expect(stillBox.minY).toBeCloseTo(200, 6);
+    expect(stillBox.maxY).toBeCloseTo(400, 6);
+
+    const ctxMotion = await draw(liveProject, liveCell(0.5), 800, 800);
+    const videoDraw = ctxMotion.draws()[0];
+    const video = createdVideos.get('rotMotion')![0];
+    expect(videoDraw.args[0]).toBe(video);
+    // Видео 640×360, contain в ячейке 400×200: scale = min(400/640, 200/360) = 0.5556 →
+    // 355.56×200, локально dx = (400 - 355.56)/2 = 22.22, dy = 0.
+    expect(videoDraw.args[1]).toBeCloseTo(22.2222, 3);
+    expect(videoDraw.args[2]).toBeCloseTo(0, 6);
+    expect(videoDraw.args[3]).toBeCloseTo(355.5556, 3);
+    expect(videoDraw.args[4]).toBeCloseTo(200, 3);
+    expectMatrix(videoDraw.matrix, m270);
+    // В экранных координатах: по X — высота картинки 200 (300..500), по Y — ширина 355.56 (122.22..477.78).
+    const videoBox = deviceBBox(videoDraw.matrix, 22.2222, 0, 355.5556, 200);
+    expect(videoBox.minX).toBeCloseTo(300, 3);
+    expect(videoBox.maxX).toBeCloseTo(500, 3);
+    expect(videoBox.minY).toBeCloseTo(122.222, 3);
+    expect(videoBox.maxY).toBeCloseTo(477.778, 3);
+    // Live-видео получило точный экспортный seek (0.5 % 2 = 0.5) и стоит на паузе.
+    expect(video.seekCalls).toBe(1);
+    expect(video.currentTime).toBeCloseTo(0.5, 5);
+    expect(video.paused).toBe(true);
   });
 });

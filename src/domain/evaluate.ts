@@ -3,6 +3,7 @@ import type {
   CellLayout,
   CropState,
   Easing,
+  FillMode,
   ID,
   LayoutKey,
   MediaKey,
@@ -180,10 +181,19 @@ function lerpShape(a: ShapeSpec, b: ShapeSpec, t: number): ShapeSpec {
 // Crop keyframes
 // ---------------------------------------------------------------------------
 
-function cloneCrop(c: CropState): CropState {
-  return { zoom: c.zoom, offsetX: c.offsetX, offsetY: c.offsetY };
+/** Legacy crops without `mode` are treated as 'cover'; unknown values fall back to 'cover'. */
+function normFillMode(mode: FillMode | undefined): FillMode {
+  return mode === 'contain' || mode === 'stretch' || mode === 'cover' ? mode : 'cover';
 }
 
+function cloneCrop(c: CropState): CropState {
+  return { zoom: c.zoom, offsetX: c.offsetX, offsetY: c.offsetY, mode: normFillMode(c.mode) };
+}
+
+/**
+ * Interpolates zoom/pan smoothly. `mode` is never blended: while inside a segment the
+ * source (earlier) crop's mode is kept; reaching the segment end yields the target mode.
+ */
 function lerpCrop(a: CropState, b: CropState, t: number): CropState {
   if (t <= 0) return cloneCrop(a);
   if (t >= 1) return cloneCrop(b);
@@ -191,6 +201,7 @@ function lerpCrop(a: CropState, b: CropState, t: number): CropState {
     zoom: lerp(a.zoom, b.zoom, t),
     offsetX: lerp(a.offsetX, b.offsetX, t),
     offsetY: lerp(a.offsetY, b.offsetY, t),
+    mode: normFillMode(a.mode),
   };
 }
 
@@ -208,6 +219,9 @@ function isSortedByTime(keys: { time: number }[]): boolean {
  *   or hold the first key if that key sits at t<=0.
  * - Between keys → smooth interpolation; on a key → exact key value.
  * - After the last key → hold the last key.
+ * `mode` is always present on the result (legacy crops without it are 'cover') and is
+ * stepped, not interpolated: inside a segment the earlier key (or base) owns it, and an
+ * exact key time yields that key's own mode.
  * Always returns a fresh object.
  */
 export function evaluateCrop(project: Project, cellId: ID, time: number): CropState {
@@ -333,6 +347,7 @@ function makeSceneCell(
   box: Box4,
   shape: ShapeSpec,
   opacity: number,
+  rotation: number | undefined,
   time: number,
 ): SceneCell {
   return {
@@ -343,6 +358,7 @@ function makeSceneCell(
     h: box.h,
     shape: cloneShape(shape),
     opacity: clamp01(opacity),
+    ...(rotation !== undefined ? { rotation } : {}),
     mediaId: project.cells[cellId]?.mediaId ?? null,
     crop: evaluateCrop(project, cellId, time),
   };
@@ -362,6 +378,8 @@ function exactFrame(key: LayoutKey, project: Project, time: number): SceneFrame 
       h: c.h,
       shape: cloneShape(c.shape),
       opacity: c.opacity,
+      // Rotation is preserved exactly as stored on the key (absent stays absent).
+      ...(c.rotation !== undefined ? { rotation: c.rotation } : {}),
       mediaId: project.cells[c.cellId]?.mediaId ?? null,
       crop: evaluateCrop(project, c.cellId, time),
     })),
@@ -373,6 +391,8 @@ function exactFrame(key: LayoutKey, project: Project, time: number): SceneFrame 
  * Exact keys return their values verbatim (cell set, geometry, opacity, background, aspect).
  * Between keys, common cells interpolate with the segment's easing (taken from `to.easing`),
  * appearing cells enter and disappearing cells leave according to `to.transition`.
+ * Rotation (degrees, missing = 0) interpolates numerically for common cells; `pop`/`morph`
+ * keep the cell's own rotation, while `split` blends between source and target rotation.
  * The result is a brand-new frame; the project is never mutated.
  */
 export function evaluateScene(project: Project, time: number): SceneFrame {
@@ -435,8 +455,9 @@ export function evaluateScene(project: Project, time: number): SceneFrame {
       if (opacity <= OPACITY_EPS) continue;
       const box = fitBox(lerpBox(cellBox(a), cellBox(b), e));
       if (box.w <= 0 || box.h <= 0) continue;
+      const rotation = lerp(a.rotation ?? 0, b.rotation ?? 0, e);
       cells.push(
-        makeSceneCell(project, a.cellId, box, lerpShape(a.shape, b.shape, e), opacity, time),
+        makeSceneCell(project, a.cellId, box, lerpShape(a.shape, b.shape, e), opacity, rotation, time),
       );
       continue;
     }
@@ -444,19 +465,24 @@ export function evaluateScene(project: Project, time: number): SceneFrame {
     // Disappearing cell.
     const opacity = clamp01(a.opacity * (1 - e));
     if (opacity <= OPACITY_EPS) continue;
+    const ownRotation = a.rotation ?? 0;
     let box: Box4;
+    let rotation: number;
     if (transition === 'pop') {
       box = fitBox(scaleBoxAroundCenter(cellBox(a), lerp(1, 0.8, e)));
+      rotation = ownRotation;
     } else if (transition === 'morph') {
       box = fitBox(scaleBoxAroundCenter(cellBox(a), lerp(1, 0.92, e)));
+      rotation = ownRotation;
     } else {
       // split: collapse toward the nearest common cell in `to` (or its largest cell).
       const dest =
         nearestCell(a, commonTo, safeAspect(to.canvasAspect)) ?? largestCell(to.cells) ?? a;
       box = fitBox(lerpBox(cellBox(a), cellBox(dest), e));
+      rotation = lerp(ownRotation, dest.rotation ?? 0, e);
     }
     if (box.w <= 0 || box.h <= 0) continue;
-    cells.push(makeSceneCell(project, a.cellId, box, a.shape, opacity, time));
+    cells.push(makeSceneCell(project, a.cellId, box, a.shape, opacity, rotation, time));
   }
 
   // 2) Appearing cells, in `to` order, appended after the shared ones.
@@ -464,19 +490,24 @@ export function evaluateScene(project: Project, time: number): SceneFrame {
     if (fromById.has(b.cellId)) continue;
     const opacity = clamp01(e);
     if (opacity <= OPACITY_EPS) continue;
+    const targetRotation = b.rotation ?? 0;
     let box: Box4;
+    let rotation: number;
     if (transition === 'pop') {
       box = fitBox(scaleBoxAroundCenter(cellBox(b), lerp(0.82, 1, e)));
+      rotation = targetRotation;
     } else if (transition === 'morph') {
       box = fitBox(scaleBoxAroundCenter(cellBox(b), lerp(0.92, 1, e)));
+      rotation = targetRotation;
     } else {
       // split: grow out of the nearest common cell in `from` (or its largest cell).
       const src =
         nearestCell(b, commonFrom, safeAspect(from.canvasAspect)) ?? largestCell(from.cells) ?? b;
       box = fitBox(lerpBox(cellBox(src), cellBox(b), e));
+      rotation = lerp(src.rotation ?? 0, targetRotation, e);
     }
     if (box.w <= 0 || box.h <= 0) continue;
-    cells.push(makeSceneCell(project, b.cellId, box, b.shape, opacity, time));
+    cells.push(makeSceneCell(project, b.cellId, box, b.shape, opacity, rotation, time));
   }
 
   return { time, canvasAspect, background, cells };
@@ -492,5 +523,6 @@ export function sceneToCells(frame: SceneFrame): CellLayout[] {
     h: c.h,
     shape: cloneShape(c.shape),
     opacity: c.opacity,
+    ...(c.rotation !== undefined ? { rotation: c.rotation } : {}),
   }));
 }

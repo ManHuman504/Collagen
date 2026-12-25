@@ -1,4 +1,5 @@
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowDownToLine,
@@ -6,12 +7,14 @@ import {
   ArrowUpToLine,
   Crop,
   Film,
+  PenTool,
   RotateCcw,
+  RotateCw,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { ShapeSpec } from '../domain/types';
+import type { FillMode, ShapeSpec } from '../domain/types';
 import {
   SHAPE_OPTIONS,
   evaluateCrop,
@@ -23,6 +26,13 @@ import { useT } from '../i18n';
 import { useEditorStore } from '../state/editorStore';
 import { importAndPlaceFiles } from '../lib/importFlow';
 import { ShapeGlyph } from './ShapeGlyph';
+import { ShapeEditorModal } from './ShapeEditorModal';
+
+const FILL_MODES: { id: FillMode; labelKey: TranslationKey }[] = [
+  { id: 'cover', labelKey: 'fill.cover' },
+  { id: 'contain', labelKey: 'fill.contain' },
+  { id: 'stretch', labelKey: 'fill.stretch' },
+];
 
 function sameShapeKind(shape: ShapeSpec, candidate: ShapeSpec): boolean {
   return shape.kind === candidate.kind;
@@ -32,7 +42,7 @@ export function Inspector() {
   const { t } = useT();
   const project = useEditorStore((s) => s.project);
   const mode = useEditorStore((s) => s.mode);
-  const playhead = useEditorStore((s) => s.playhead);
+  const playhead = useEditorStore((s) => (s.playing ? 0 : s.playhead));
   const selectedCellIds = useEditorStore((s) => s.selectedCellIds);
   const cropCellId = useEditorStore((s) => s.cropCellId);
   const setCropMode = useEditorStore((s) => s.setCropMode);
@@ -42,6 +52,7 @@ export function Inspector() {
   const resetCrop = useEditorStore((s) => s.resetCrop);
   const updateCellShape = useEditorStore((s) => s.updateCellShape);
   const updateCellShapeLive = useEditorStore((s) => s.updateCellShapeLive);
+  const updateCellRotationLive = useEditorStore((s) => s.updateCellRotationLive);
   const applyShapeToAll = useEditorStore((s) => s.applyShapeToAll);
   const bringForward = useEditorStore((s) => s.bringForward);
   const deleteCell = useEditorStore((s) => s.deleteCell);
@@ -52,6 +63,7 @@ export function Inspector() {
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const svgInputRef = useRef<HTMLInputElement>(null);
+  const [shapeEditorOpen, setShapeEditorOpen] = useState(false);
 
   const time = mode === 'motion' ? playhead : 0;
   const scene = useMemo(() => evaluateScene(project, time), [project, time]);
@@ -154,7 +166,11 @@ export function Inspector() {
                   {media.name}
                 </span>
                 <span className="inspector-media-kind">
-                  {media.kind === 'video' ? t('inspector.video') : `${media.width} × ${media.height}`}
+                  {media.live
+                    ? t('inspector.live')
+                    : media.kind === 'video'
+                      ? t('inspector.video')
+                      : `${media.width} × ${media.height}`}
                 </span>
               </div>
               <button
@@ -193,6 +209,27 @@ export function Inspector() {
               <span>{isCropping ? t('inspector.cropActive') : t('inspector.crop')}</span>
             </button>
           </div>
+
+          {media && (
+            <div className="fill-control">
+              <span className="fill-control-label">{t('inspector.fill')}</span>
+              <div className="segmented compact fill-segmented">
+                {FILL_MODES.map((m) => {
+                  const currentMode = crop.mode ?? 'cover';
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={currentMode === m.id ? 'is-active' : ''}
+                      onClick={() => setCropField({ mode: m.id })}
+                    >
+                      {t(m.labelKey)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </section>
 
         {isCropping && (
@@ -209,10 +246,10 @@ export function Inspector() {
               <span className="slider-value">{crop.zoom.toFixed(2)}×</span>
               <input
                 type="range"
-                min={1}
+                min={0.2}
                 max={4}
                 step={0.01}
-                value={Math.min(4, Math.max(1, crop.zoom))}
+                value={Math.min(4, Math.max(0.2, crop.zoom))}
                 onPointerDown={beginTransaction}
                 onPointerUp={endTransaction}
                 onKeyDown={(e) => {
@@ -310,6 +347,14 @@ export function Inspector() {
               )}
             </button>
           </div>
+          <button
+            type="button"
+            className="btn-soft btn-small shape-draw-btn"
+            onClick={() => setShapeEditorOpen(true)}
+          >
+            <PenTool size={13} />
+            <span>{t('inspector.shape.draw')}</span>
+          </button>
           {isRound && (
             <label className="slider-row slider-row-inline">
               <span>{t('inspector.shape.radius')}</span>
@@ -331,6 +376,51 @@ export function Inspector() {
               />
             </label>
           )}
+        </section>
+
+        {/* Rotation */}
+        <section className="inspector-section">
+          <div className="section-label-row">
+            <span className="section-label">
+              <RotateCw size={12} className="section-label-icon" />
+              {t('inspector.rotate')}
+            </span>
+            <button
+              type="button"
+              className="link-btn"
+              disabled={Math.abs(cell.rotation ?? 0) < 0.05}
+              onClick={() => {
+                beginTransaction();
+                updateCellRotationLive(cellId, 0);
+                endTransaction();
+              }}
+            >
+              <RotateCcw size={12} />
+              {t('inspector.rotateReset')}
+            </button>
+          </div>
+          <label className="slider-row">
+            <span>{t('inspector.rotate')}</span>
+            <span className="slider-value">
+              {Math.round(cell.rotation ?? 0) > 0 ? '+' : ''}
+              {Math.round(cell.rotation ?? 0)}°
+            </span>
+            <input
+              type="range"
+              min={-180}
+              max={180}
+              step={1}
+              value={Math.round(cell.rotation ?? 0)}
+              onPointerDown={beginTransaction}
+              onPointerUp={endTransaction}
+              onKeyDown={(e) => {
+                if (e.key.startsWith('Arrow') || e.key === 'Home' || e.key === 'End') beginTransaction();
+              }}
+              onKeyUp={endTransaction}
+              onBlur={endTransaction}
+              onChange={(e) => updateCellRotationLive(cellId, Number(e.target.value))}
+            />
+          </label>
         </section>
 
         {/* Layer */}
@@ -385,6 +475,11 @@ export function Inspector() {
           <span>{t('inspector.delete')}</span>
         </button>
       </div>
+      {shapeEditorOpen &&
+        createPortal(
+          <ShapeEditorModal cellId={cellId} onClose={() => setShapeEditorOpen(false)} />,
+          document.body,
+        )}
     </aside>
   );
 }

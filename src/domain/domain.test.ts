@@ -39,6 +39,10 @@ const CELL_PRESETS: Exclude<PresetId, 'auto'>[] = [
   'cinema',
   'strip',
   'organic',
+  'columns',
+  'tiles',
+  'fan',
+  'spotlight',
 ];
 
 function boxesOverlap(a: CellLayout, b: CellLayout, eps = 1e-6): boolean {
@@ -56,31 +60,105 @@ function expectValidLayout(
   label: string,
   opts: { noOverlap?: boolean; allowOpacity?: boolean } = {},
 ): void {
-  expect(cells.length, label).toBe(count);
-  expect(new Set(cells.map((c) => c.cellId)).size, `${label} unique ids`).toBe(count);
-  for (const c of cells) {
-    for (const v of [c.x, c.y, c.w, c.h, c.opacity]) {
-      expect(Number.isFinite(v), `${label} finite`).toBe(true);
+  const problems: string[] = [];
+  if (cells.length !== count) problems.push(`length ${cells.length} !== ${count}`);
+  const ids = new Set(cells.map((c) => c.cellId));
+  if (ids.size !== cells.length) problems.push('duplicate cell ids');
+  cells.forEach((c, i) => {
+    for (const [name, v] of Object.entries({ x: c.x, y: c.y, w: c.w, h: c.h, opacity: c.opacity })) {
+      if (!Number.isFinite(v)) problems.push(`cell ${i}: ${name} is not finite`);
     }
-    expect(c.w, `${label} w>0`).toBeGreaterThan(0);
-    expect(c.h, `${label} h>0`).toBeGreaterThan(0);
-    expect(c.x, `${label} x>=0`).toBeGreaterThanOrEqual(-1e-9);
-    expect(c.y, `${label} y>=0`).toBeGreaterThanOrEqual(-1e-9);
-    expect(c.x + c.w, `${label} inside x`).toBeLessThanOrEqual(1 + 1e-6);
-    expect(c.y + c.h, `${label} inside y`).toBeLessThanOrEqual(1 + 1e-6);
-    if (!opts.allowOpacity) expect(c.opacity, `${label} opacity`).toBe(1);
-    if (c.opacity < 0 || c.opacity > 1) throw new Error(`${label}: opacity out of range`);
+    if (!(c.w > 0)) problems.push(`cell ${i}: w=${c.w}`);
+    if (!(c.h > 0)) problems.push(`cell ${i}: h=${c.h}`);
+    if (c.x < -1e-9) problems.push(`cell ${i}: x=${c.x}`);
+    if (c.y < -1e-9) problems.push(`cell ${i}: y=${c.y}`);
+    if (c.x + c.w > 1 + 1e-6) problems.push(`cell ${i}: x+w=${c.x + c.w}`);
+    if (c.y + c.h > 1 + 1e-6) problems.push(`cell ${i}: y+h=${c.y + c.h}`);
+    if (!opts.allowOpacity && c.opacity !== 1) problems.push(`cell ${i}: opacity=${c.opacity}`);
+    if (c.opacity < 0 || c.opacity > 1) problems.push(`cell ${i}: opacity out of range`);
     if (c.shape.kind === 'round') {
-      expect(c.shape.radius ?? 0).toBeGreaterThan(0);
-      expect(c.shape.radius ?? 0).toBeLessThanOrEqual(0.5);
+      const r = c.shape.radius ?? -1;
+      if (!(r > 0) || r > 0.5) problems.push(`cell ${i}: bad round radius ${r}`);
     }
-  }
+  });
   if (opts.noOverlap !== false) {
     for (let i = 0; i < cells.length; i++) {
       for (let j = i + 1; j < cells.length; j++) {
-        expect(boxesOverlap(cells[i]!, cells[j]!), `${label} overlap ${i}x${j}`).toBe(false);
+        if (boxesOverlap(cells[i]!, cells[j]!)) problems.push(`overlap ${i}x${j}`);
       }
     }
+  }
+  expect(problems, label).toEqual([]);
+}
+
+function dimsOf(aspect: number): { W: number; H: number } {
+  const W = aspect >= 1 ? aspect : 1;
+  const H = aspect >= 1 ? 1 : 1 / aspect;
+  return { W, H };
+}
+
+function aspectOfPx(W: number, H: number): number {
+  return W / H;
+}
+
+/**
+ * Fan-specific checks: one 4:5 pixel size for every card, cards strictly inside the
+ * margin box, distinct centres, neighbours overlapping along the arc, central cards on top.
+ */
+function expectValidFanLayout(cells: CellLayout[], count: number, aspect: number, label: string): void {
+  expectValidLayout(cells, count, label, { noOverlap: false });
+  const { W, H } = dimsOf(aspect);
+  const inner = innerRect(aspect);
+  for (const c of cells) {
+    expect(c.x, `${label} inside left`).toBeGreaterThanOrEqual(inner.x - 1e-9);
+    expect(c.y, `${label} inside top`).toBeGreaterThanOrEqual(inner.y - 1e-9);
+    expect(c.x + c.w, `${label} inside right`).toBeLessThanOrEqual(inner.x + inner.w + 1e-9);
+    expect(c.y + c.h, `${label} inside bottom`).toBeLessThanOrEqual(inner.y + inner.h + 1e-9);
+  }
+  if (count < 2) return;
+  // Rotation must not push the visible card corners outside the margin box.
+  const env = rotatedEnvelope(cells, aspect);
+  expect(env.minX, `${label} rotated inside left`).toBeGreaterThanOrEqual(inner.x - 1e-9);
+  expect(env.minY, `${label} rotated inside top`).toBeGreaterThanOrEqual(inner.y - 1e-9);
+  expect(env.maxX, `${label} rotated inside right`).toBeLessThanOrEqual(inner.x + inner.w + 1e-9);
+  expect(env.maxY, `${label} rotated inside bottom`).toBeLessThanOrEqual(inner.y + inner.h + 1e-9);
+  const pxW = cells[0]!.w * W;
+  const pxH = cells[0]!.h * H;
+  expect(pxW / pxH, `${label} card 4:5`).toBeCloseTo(0.8, 6);
+  for (const c of cells) {
+    expect(c.w * W, `${label} equal card width`).toBeCloseTo(pxW, 9);
+    expect(c.h * H, `${label} equal card height`).toBeCloseTo(pxH, 9);
+  }
+
+  // Distinct card centres (cards stay distinguishable even when heavily overlapped).
+  const centers = new Set(
+    cells.map((c) => `${(c.x + c.w / 2).toFixed(5)},${(c.y + c.h / 2).toFixed(5)}`),
+  );
+  expect(centers.size, `${label} distinct centres`).toBe(count);
+
+  // Cards are ordered along the fan axis; every adjacent pair overlaps.
+  const vertical = aspectOfPx(W, H) < 0.85;
+  const axisCenter = (c: CellLayout): number =>
+    vertical ? c.y + c.h / 2 : c.x + c.w / 2;
+  const ordered = [...cells].sort((a, b) => axisCenter(a) - axisCenter(b));
+  for (let i = 0; i + 1 < ordered.length; i++) {
+    expect(boxesOverlap(ordered[i]!, ordered[i + 1]!), `${label} adjacent overlap ${i}`).toBe(true);
+  }
+
+  // Z-order: outer cards first, the most central card(s) last (drawn on top).
+  const values = ordered.map(axisCenter);
+  const mid = (values[0]! + values[values.length - 1]!) / 2;
+  const dist = (c: CellLayout): number => Math.abs(axisCenter(c) - mid);
+  const minDist = Math.min(...cells.map(dist));
+  const maxDist = Math.max(...cells.map(dist));
+  expect(dist(cells[0]!), `${label} outermost drawn first`).toBeCloseTo(maxDist, 9);
+  expect(dist(cells[cells.length - 1]!), `${label} central drawn last`).toBeLessThanOrEqual(
+    minDist + 1e-9,
+  );
+  for (let i = 1; i < cells.length; i++) {
+    expect(dist(cells[i]!), `${label} z moves inward ${i}`).toBeLessThanOrEqual(
+      dist(cells[i - 1]!) + 1e-9,
+    );
   }
 }
 
@@ -89,6 +167,32 @@ function innerRect(aspect: number, margin = 0.045): { x: number; y: number; w: n
   const W = aspect >= 1 ? aspect : 1;
   const H = aspect >= 1 ? 1 : 1 / aspect;
   return { x: margin / W, y: margin / H, w: 1 - (2 * margin) / W, h: 1 - (2 * margin) / H };
+}
+
+/** Axis-aligned envelope (normalized) of the cells after applying their rotation around centres. */
+function rotatedEnvelope(
+  cells: CellLayout[],
+  aspect: number,
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  const { W, H } = dimsOf(aspect);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of cells) {
+    const r = ((c.rotation ?? 0) * Math.PI) / 180;
+    const pw = c.w * W;
+    const ph = c.h * H;
+    const hw = (pw * Math.abs(Math.cos(r)) + ph * Math.abs(Math.sin(r))) / 2;
+    const hh = (pw * Math.abs(Math.sin(r)) + ph * Math.abs(Math.cos(r))) / 2;
+    const cx = (c.x + c.w / 2) * W;
+    const cy = (c.y + c.h / 2) * H;
+    minX = Math.min(minX, (cx - hw) / W);
+    maxX = Math.max(maxX, (cx + hw) / W);
+    minY = Math.min(minY, (cy - hh) / H);
+    maxY = Math.max(maxY, (cy + hh) / H);
+  }
+  return { minX, minY, maxX, maxY };
 }
 
 function geometrySignature(cells: CellLayout[]): string {
@@ -197,6 +301,10 @@ describe('PRESETS', () => {
       'cinema',
       'strip',
       'organic',
+      'columns',
+      'tiles',
+      'fan',
+      'spotlight',
     ]);
     for (const p of PRESETS) {
       expect(p.labelKey).toBe(`preset.${p.id}`);
@@ -209,17 +317,43 @@ describe('PRESETS', () => {
 // ---------------------------------------------------------------------------
 
 describe('generateLayout', () => {
-  const counts = [1, 2, 3, 5, 7, 9, 12, 15, 20, 24];
-  const aspects = [0.5625, 1, 1.78];
+  const counts = Array.from({ length: 24 }, (_, i) => i + 1); // 1..24
+  const aspects = [0.5, 0.5625, 0.75, 1, 1.333, 1.78, 2.0, 2.333];
 
-  it('produces valid, non-overlapping cells for every preset, count and aspect', () => {
+  function expectPresetLayout(presetId: PresetId, count: number, aspect: number, label?: string): void {
+    const tag = label ?? `${presetId} n=${count} a=${aspect}`;
+    const cells = generateLayout(presetId, count, aspect);
+    if (presetId === 'fan') expectValidFanLayout(cells, count, aspect, tag);
+    else expectValidLayout(cells, count, tag);
+  }
+
+  it('produces valid cells for every preset, count 1..24 and aspect (only fan overlaps)', () => {
     for (const preset of PRESETS) {
       for (const aspect of aspects) {
         for (const count of counts) {
-          const cells = generateLayout(preset.id, count, aspect);
-          expectValidLayout(cells, count, `${preset.id} n=${count} a=${aspect}`);
+          expectPresetLayout(preset.id, count, aspect);
         }
       }
+    }
+  });
+
+  it('21:9 and 9:16 canvases keep every preset inside [0,1] for all counts 1..24', () => {
+    for (const aspect of [21 / 9, 2.3333, 9 / 16]) {
+      for (const preset of CELL_PRESETS) {
+        for (const count of counts) {
+          const cells = generateLayout(preset, count, aspect);
+          const label = `${preset} n=${count} a=${aspect}`;
+          if (preset === 'fan') expectValidFanLayout(cells, count, aspect, label);
+          else expectValidLayout(cells, count, label);
+          for (const c of cells) {
+            expect(c.x, label).toBeGreaterThanOrEqual(0);
+            expect(c.y, label).toBeGreaterThanOrEqual(0);
+            expect(c.x + c.w, label).toBeLessThanOrEqual(1 + 1e-9);
+            expect(c.y + c.h, label).toBeLessThanOrEqual(1 + 1e-9);
+          }
+        }
+      }
+      for (const count of counts) expectPresetLayout('auto', count, aspect);
     }
   });
 
@@ -227,8 +361,7 @@ describe('generateLayout', () => {
     for (const preset of PRESETS) {
       for (const aspect of [0.4, 0.5625, 1, 2.35, 3.2]) {
         for (const count of [1, 4, 13, 24, 30]) {
-          const cells = generateLayout(preset.id, count, aspect);
-          expectValidLayout(cells, count, `${preset.id} n=${count} a=${aspect}`);
+          expectPresetLayout(preset.id, count, aspect);
         }
       }
     }
@@ -236,31 +369,33 @@ describe('generateLayout', () => {
 
   it('clamps count to at least 1 and ignores bad aspect values', () => {
     for (const preset of PRESETS) {
-      const zero = generateLayout(preset.id, 0, 1.5);
-      expectValidLayout(zero, 1, `${preset.id} count=0`);
-      const negative = generateLayout(preset.id, -5, 1.5);
-      expectValidLayout(negative, 1, `${preset.id} count=-5`);
-      const badAspect = generateLayout(preset.id, 4, Number.NaN);
-      expectValidLayout(badAspect, 4, `${preset.id} NaN aspect`);
-      const zeroAspect = generateLayout(preset.id, 4, 0);
-      expectValidLayout(zeroAspect, 4, `${preset.id} zero aspect`);
+      for (const [label, cells, count, aspect] of [
+        ['count=0', generateLayout(preset.id, 0, 1.5), 1, 1.5],
+        ['count=-5', generateLayout(preset.id, -5, 1.5), 1, 1.5],
+        ['NaN aspect', generateLayout(preset.id, 4, Number.NaN), 4, 1],
+        ['zero aspect', generateLayout(preset.id, 4, 0), 4, 1],
+      ] as const) {
+        if (preset.id === 'fan') expectValidFanLayout(cells, count, aspect, `${preset.id} ${label}`);
+        else expectValidLayout(cells, count, `${preset.id} ${label}`);
+      }
     }
   });
 
-  it('keeps every preset inside the requested margin (following the strip axis for strip)', () => {
+  it('keeps every preset inside the requested margin', () => {
     for (const preset of PRESETS) {
       for (const aspect of [0.5625, 1, 1.78]) {
         const expected = innerRect(aspect);
         const cells = generateLayout(preset.id, 6, aspect);
+        const tag = `${preset.id} a=${aspect}`;
         const minX = Math.min(...cells.map((c) => c.x));
         const minY = Math.min(...cells.map((c) => c.y));
         const maxX = Math.max(...cells.map((c) => c.x + c.w));
         const maxY = Math.max(...cells.map((c) => c.y + c.h));
         // Never closer to the canvas edge than the margin.
-        expect(minX, `${preset.id} a=${aspect} minX>=m`).toBeGreaterThanOrEqual(expected.x - 1e-9);
-        expect(minY, `${preset.id} a=${aspect} minY>=m`).toBeGreaterThanOrEqual(expected.y - 1e-9);
-        expect(maxX, `${preset.id} a=${aspect} maxX<=1-m`).toBeLessThanOrEqual(expected.x + expected.w + 1e-9);
-        expect(maxY, `${preset.id} a=${aspect} maxY<=1-m`).toBeLessThanOrEqual(expected.y + expected.h + 1e-9);
+        expect(minX, `${tag} minX>=m`).toBeGreaterThanOrEqual(expected.x - 1e-9);
+        expect(minY, `${tag} minY>=m`).toBeGreaterThanOrEqual(expected.y - 1e-9);
+        expect(maxX, `${tag} maxX<=1-m`).toBeLessThanOrEqual(expected.x + expected.w + 1e-9);
+        expect(maxY, `${tag} maxY<=1-m`).toBeLessThanOrEqual(expected.y + expected.h + 1e-9);
         if (preset.id === 'strip') {
           // The strip runs along the long canvas side and is centered on the other axis.
           if (aspect >= 1) {
@@ -274,25 +409,63 @@ describe('generateLayout', () => {
             expect(minX, 'strip tall centered left').toBeGreaterThan(expected.x);
             expect(expected.x + expected.w - maxX, 'strip tall centered right').toBeGreaterThan(0);
           }
+        } else if (preset.id === 'fan') {
+          // Including rotation, the cards stay in the margin box and their visible
+          // silhouette is centred on both axes.
+          const env = rotatedEnvelope(cells, aspect);
+          expect(env.minX, `${tag} fan rotated minX`).toBeGreaterThanOrEqual(expected.x - 1e-9);
+          expect(env.minY, `${tag} fan rotated minY`).toBeGreaterThanOrEqual(expected.y - 1e-9);
+          expect(env.maxX, `${tag} fan rotated maxX`).toBeLessThanOrEqual(expected.x + expected.w + 1e-9);
+          expect(env.maxY, `${tag} fan rotated maxY`).toBeLessThanOrEqual(expected.y + expected.h + 1e-9);
+          expect(env.minX - expected.x, `${tag} fan centred x left`).toBeCloseTo(
+            expected.x + expected.w - env.maxX,
+            6,
+          );
+          expect(env.minY - expected.y, `${tag} fan centred y top`).toBeCloseTo(
+            expected.y + expected.h - env.maxY,
+            6,
+          );
+        } else if (preset.id === 'tiles') {
+          // Centred block: symmetric air on both axes, touching the inner rect on the tight axis.
+          const airLeft = minX - expected.x;
+          const airRight = expected.x + expected.w - maxX;
+          const airTop = minY - expected.y;
+          const airBottom = expected.y + expected.h - maxY;
+          expect(airLeft, `${tag} tiles air x`).toBeCloseTo(airRight, 6);
+          expect(airTop, `${tag} tiles air y`).toBeCloseTo(airBottom, 6);
+          expect(Math.min(airLeft, airTop), `${tag} tiles touches tight axis`).toBeLessThan(1e-6);
         } else {
           // Every other preset reaches all four edges of the inner rect.
-          expect(minX, `${preset.id} a=${aspect} minX`).toBeCloseTo(expected.x, 6);
-          expect(minY, `${preset.id} a=${aspect} minY`).toBeCloseTo(expected.y, 6);
-          expect(maxX, `${preset.id} a=${aspect} maxX`).toBeCloseTo(expected.x + expected.w, 6);
-          expect(maxY, `${preset.id} a=${aspect} maxY`).toBeCloseTo(expected.y + expected.h, 6);
+          expect(minX, `${tag} minX`).toBeCloseTo(expected.x, 6);
+          expect(minY, `${tag} minY`).toBeCloseTo(expected.y, 6);
+          expect(maxX, `${tag} maxX`).toBeCloseTo(expected.x + expected.w, 6);
+          expect(maxY, `${tag} maxY`).toBeCloseTo(expected.y + expected.h, 6);
         }
       }
     }
   });
 
-  it('fills the inner rect with a single cell for count=1', () => {
+  it('fills the inner rect with a single cell for count=1 (tiles: largest centred square)', () => {
     for (const preset of PRESETS) {
+      if (preset.id === 'tiles') continue;
       for (const aspect of [0.5625, 1, 1.78]) {
         const cells = generateLayout(preset.id, 1, aspect);
-        expectValidLayout(cells, 1, `${preset.id} n=1 a=${aspect}`);
-        const expected = innerRect(aspect);
-        expectBoxClose(cells[0]!, expected);
+        expectValidLayout(cells, 1, `${preset.id} n=1 a=${aspect}`, { noOverlap: false });
+        expectBoxClose(cells[0]!, innerRect(aspect));
       }
+    }
+    for (const aspect of [0.5, 0.5625, 1, 1.78, 2.333]) {
+      const { W, H } = dimsOf(aspect);
+      const inner = innerRect(aspect);
+      const cells = generateLayout('tiles', 1, aspect);
+      expectValidLayout(cells, 1, `tiles n=1 a=${aspect}`);
+      const c = cells[0]!;
+      const sidePx = Math.min(inner.w * W, inner.h * H);
+      expect(c.w * W).toBeCloseTo(sidePx, 9);
+      expect(c.h * H).toBeCloseTo(sidePx, 9);
+      expect(c.x + c.w / 2).toBeCloseTo(0.5, 9);
+      expect(c.y + c.h / 2).toBeCloseTo(0.5, 9);
+      if (Math.abs(aspect - 1) < 1e-9) expectBoxClose(c, inner);
     }
   });
 
@@ -347,26 +520,61 @@ describe('generateLayout', () => {
         }
       }
     }
-    const allowedOrganic = new Set(['ellipse', 'arch', 'pill', 'heart', 'star', 'blob']);
+    const allowedOrganic = new Set([
+      'ellipse',
+      'arch',
+      'leaf',
+      'pill',
+      'heart',
+      'flower',
+      'star',
+      'blob',
+    ]);
     const kinds = new Set<string>();
     const organic = generateLayout('organic', 9, 1);
     for (const c of organic) {
       expect(allowedOrganic.has(c.shape.kind)).toBe(true);
       kinds.add(c.shape.kind);
     }
-    expect(kinds.size).toBe(6);
-    expect([...kinds].sort()).toEqual(['arch', 'blob', 'ellipse', 'heart', 'pill', 'star']);
+    expect(kinds.size).toBe(8);
+    expect([...kinds].sort()).toEqual([
+      'arch',
+      'blob',
+      'ellipse',
+      'flower',
+      'heart',
+      'leaf',
+      'pill',
+      'star',
+    ]);
+    // the organic preset really uses the new leaf/flower shapes across a larger layout
+    const bigOrganic = generateLayout('organic', 24, 1.78);
+    const bigKinds = new Set(bigOrganic.map((c) => c.shape.kind));
+    expect(bigKinds.has('leaf')).toBe(true);
+    expect(bigKinds.has('flower')).toBe(true);
   });
 
   it('gives each preset a noticeably different composition', () => {
-    for (const aspect of [0.5625, 1, 1.78]) {
-      for (const count of [5, 9, 12]) {
+    // n=9 on a square canvas is the one inherent coincidence: an exact 3x3 grid of
+    // squares (tiles) is the same as grid's 3x3 layout, so it is checked separately.
+    for (const aspect of [0.5625, 1, 1.78, 2.333]) {
+      for (const count of [5, 7, 12]) {
         const signatures = CELL_PRESETS.map((id) => geometrySignature(generateLayout(id, count, aspect)));
         expect(new Set(signatures).size, `distinct presets n=${count} a=${aspect}`).toBe(
           CELL_PRESETS.length,
         );
       }
     }
+    // grid vs tiles coincide only when equal squares exactly tile the inner rect
+    expect(geometrySignature(generateLayout('tiles', 9, 1))).toBe(
+      geometrySignature(generateLayout('grid', 9, 1)),
+    );
+    expect(geometrySignature(generateLayout('tiles', 12, 1))).not.toBe(
+      geometrySignature(generateLayout('grid', 12, 1)),
+    );
+    expect(geometrySignature(generateLayout('tiles', 9, 1.78))).not.toBe(
+      geometrySignature(generateLayout('grid', 9, 1.78)),
+    );
   });
 
   it('adapts orientations to the canvas aspect (hero / strip / stairs / cinema)', () => {
@@ -417,6 +625,242 @@ describe('generateLayout', () => {
       }
     }
   });
+
+  it('columns: 2–4 asymmetric columns, each stacking cards of varied heights', () => {
+    const colCount = (cells: CellLayout[]): number => new Set(cells.map((c) => c.x.toFixed(6))).size;
+    expect(colCount(generateLayout('columns', 12, 1.78))).toBe(4);
+    expect(colCount(generateLayout('columns', 12, 1))).toBe(3);
+    expect(colCount(generateLayout('columns', 12, 0.5625))).toBe(2);
+    expect(colCount(generateLayout('columns', 5, 2.333))).toBe(3);
+    expect(colCount(generateLayout('columns', 4, 1))).toBe(2);
+    for (const aspect of [0.5625, 1, 1.78, 2.333]) {
+      for (const n of [4, 7, 12, 24]) {
+        const cells = generateLayout('columns', n, aspect);
+        expectValidLayout(cells, n, `columns n=${n} a=${aspect}`);
+        const k = colCount(cells);
+        expect(k, `columns n=${n} a=${aspect} col count`).toBeGreaterThanOrEqual(2);
+        expect(k, `columns n=${n} a=${aspect} col count`).toBeLessThanOrEqual(4);
+        // distinct widths per column (asymmetric columns, not a plain grid)
+        expect(new Set(cells.map((c) => c.w.toFixed(5))).size).toBe(k);
+        const byCol = new Map<string, CellLayout[]>();
+        for (const c of cells) {
+          const key = c.x.toFixed(6);
+          byCol.set(key, [...(byCol.get(key) ?? []), c]);
+        }
+        expect(byCol.size).toBe(k);
+        const inner = innerRect(aspect);
+        for (const col of byCol.values()) {
+          // column stacks span the inner rect from top to bottom
+          const top = Math.min(...col.map((c) => c.y));
+          const bottom = Math.max(...col.map((c) => c.y + c.h));
+          expect(top, `columns n=${n} a=${aspect} top`).toBeCloseTo(inner.y, 6);
+          expect(bottom, `columns n=${n} a=${aspect} bottom`).toBeCloseTo(inner.y + inner.h, 6);
+          if (n >= 2 * k) {
+            expect(col.length).toBeGreaterThanOrEqual(2);
+            // cards inside a column do not all share one height
+            expect(new Set(col.map((c) => c.h.toFixed(4))).size).toBeGreaterThan(1);
+          }
+        }
+      }
+    }
+    const sample = generateLayout('columns', 12, 1.78);
+    expect(new Set(sample.map((c) => c.h.toFixed(4))).size).toBeGreaterThan(3);
+  });
+
+  it('tiles: equal pixel-space squares, equal gaps, centred block and centred last row', () => {
+    for (const aspect of [0.5, 0.5625, 1, 1.78, 2.333]) {
+      const { W, H } = dimsOf(aspect);
+      for (const n of [1, 2, 3, 5, 7, 8, 10, 12, 17, 24]) {
+        const cells = generateLayout('tiles', n, aspect);
+        expectValidLayout(cells, n, `tiles n=${n} a=${aspect}`);
+        const side = cells[0]!.w * W;
+        for (const c of cells) {
+          // square in pixel proportions and all the same size
+          expect(c.w * W, `tiles square w n=${n} a=${aspect}`).toBeCloseTo(side, 9);
+          expect(c.h * H, `tiles square h n=${n} a=${aspect}`).toBeCloseTo(side, 9);
+        }
+        // group cells into rows (top to bottom) and columns within each row
+        const rowsMap = new Map<string, CellLayout[]>();
+        for (const c of cells) {
+          const key = c.y.toFixed(6);
+          rowsMap.set(key, [...(rowsMap.get(key) ?? []), c]);
+        }
+        const rowList = [...rowsMap.entries()]
+          .sort((a, b) => +a[0] - +b[0])
+          .map(([, row]) => row.sort((a, b) => a.x - b.x));
+        // every row (including the last partial one) is centred on the canvas
+        for (const row of rowList) {
+          const left = row[0]!.x;
+          const right = row[row.length - 1]!.x + row[row.length - 1]!.w;
+          expect(left, `tiles row centred n=${n} a=${aspect}`).toBeCloseTo(1 - right, 6);
+        }
+        // equal gaps in pixels horizontally and vertically
+        const gapsPx: number[] = [];
+        for (const row of rowList) {
+          for (let i = 1; i < row.length; i++) {
+            gapsPx.push((row[i]!.x - (row[i - 1]!.x + row[i - 1]!.w)) * W);
+          }
+        }
+        for (let r = 1; r < rowList.length; r++) {
+          gapsPx.push((rowList[r]![0]!.y - (rowList[r - 1]![0]!.y + rowList[r - 1]![0]!.h)) * H);
+        }
+        for (const g of gapsPx) expect(g, `tiles gap n=${n} a=${aspect}`).toBeCloseTo(0.016, 6);
+        // the whole block is vertically centred
+        const top = Math.min(...cells.map((c) => c.y));
+        const bottom = Math.max(...cells.map((c) => c.y + c.h));
+        expect(top, `tiles block centred n=${n} a=${aspect}`).toBeCloseTo(1 - bottom, 6);
+      }
+    }
+    // squares are as large as possible: a 10-tile layout fills the tight dimension
+    for (const aspect of [0.5625, 1, 1.78]) {
+      const { W, H } = dimsOf(aspect);
+      const inner = innerRect(aspect);
+      const cells = generateLayout('tiles', 10, aspect);
+      const side = cells[0]!.w * W;
+      const fullW = inner.w * W;
+      const fullH = inner.h * H;
+      // some row or column arrangement reaches the tight limit
+      const fillW = (n: number): number => n * side + (n - 1) * 0.016;
+      const cols = new Set(cells.map((c) => c.x.toFixed(6))).size;
+      const rows = new Set(cells.map((c) => c.y.toFixed(6))).size;
+      expect(
+        Math.abs(fillW(cols) - fullW) < 1e-6 || Math.abs(fillW(rows) - fullH) < 1e-6,
+        `tiles n=10 a=${aspect} maximal squares`,
+      ).toBe(true);
+    }
+  });
+
+  it('fan: count=1 is a normal cell; count>=2 are equal 4:5 cards along an arc, central cards on top', () => {
+    for (const aspect of [0.5, 0.5625, 1, 1.78, 2.333]) {
+      const one = generateLayout('fan', 1, aspect);
+      expectValidLayout(one, 1, `fan n=1 a=${aspect}`, { noOverlap: false });
+      expectBoxClose(one[0]!, innerRect(aspect));
+      for (const n of [2, 3, 5, 9, 12, 24]) {
+        expectValidFanLayout(generateLayout('fan', n, aspect), n, aspect, `fan n=${n} a=${aspect}`);
+      }
+      // count=1 uses the same round cell shape as other presets
+      expect(one[0]!.shape.kind).toBe('round');
+    }
+    // fan genuinely overlaps (it is the only preset allowed to)
+    const fan = generateLayout('fan', 5, 1.78);
+    let overlappingPairs = 0;
+    for (let i = 0; i < fan.length; i++) {
+      for (let j = i + 1; j < fan.length; j++) if (boxesOverlap(fan[i]!, fan[j]!)) overlappingPairs++;
+    }
+    expect(overlappingPairs).toBeGreaterThan(0);
+
+    // wide → cards fan left→right, middle card raised (smaller y) and drawn last
+    const wide = generateLayout('fan', 5, 1.78);
+    const wideByX = [...wide].sort((a, b) => a.x + a.w / 2 - (b.x + b.w / 2));
+    expect(wideByX[2]!.y).toBeLessThan(wideByX[0]!.y);
+    expect(wideByX[2]!.y).toBeLessThan(wideByX[4]!.y);
+    expect(wide[wide.length - 1]!.cellId).toBe(wideByX[2]!.cellId); // middle card on top
+    // tall → cards fan top→bottom, middle card bowed left (smaller x) and drawn last
+    const tall = generateLayout('fan', 5, 0.5625);
+    const tallByY = [...tall].sort((a, b) => a.y + a.h / 2 - (b.y + b.h / 2));
+    expect(tallByY[2]!.x).toBeLessThan(tallByY[0]!.x);
+    expect(tallByY[2]!.x).toBeLessThan(tallByY[4]!.x);
+    expect(tall[tall.length - 1]!.cellId).toBe(tallByY[2]!.cellId);
+  });
+
+  it('fan: cards shrink and overlap more as count grows, but stay distinguishable', () => {
+    for (const aspect of [0.5625, 1, 1.78]) {
+      const { W, H } = dimsOf(aspect);
+      const vertical = W / H < 0.85;
+      const sizes: number[] = [];
+      const sliceFractions: number[] = [];
+      for (const n of [2, 5, 9, 12, 24]) {
+        const cells = generateLayout('fan', n, aspect);
+        expectValidFanLayout(cells, n, aspect, `fan n=${n} a=${aspect}`);
+        sizes.push(cells[0]!.w * W);
+        // visible slice of a neighbour relative to the card size along the fan axis
+        const ordered = [...cells].sort((a, b) =>
+          vertical ? a.y + a.h / 2 - (b.y + b.h / 2) : a.x + a.w / 2 - (b.x + b.w / 2),
+        );
+        const i = Math.floor((n - 1) / 2);
+        const a = ordered[i]!;
+        const b = ordered[i + 1]!;
+        const step = vertical
+          ? ((b.y + b.h / 2 - (a.y + a.h / 2)) * H) / (a.h * H)
+          : ((b.x + b.w / 2 - (a.x + a.w / 2)) * W) / (a.w * W);
+        sliceFractions.push(step);
+        expect(step, `fan n=${n} a=${aspect} visible slice`).toBeGreaterThanOrEqual(0.25);
+        // all boxes are distinct
+        const boxes = new Set(
+          cells.map((c) => `${c.x.toFixed(4)},${c.y.toFixed(4)},${c.w.toFixed(4)},${c.h.toFixed(4)}`),
+        );
+        expect(boxes.size).toBe(n);
+      }
+      for (let i = 1; i < sizes.length; i++) {
+        expect(sizes[i]!, `fan sizes shrink a=${aspect}`).toBeLessThanOrEqual(sizes[i - 1]! + 1e-9);
+      }
+      expect(sizes[sizes.length - 1]!).toBeLessThan(sizes[0]!);
+      expect(sliceFractions[sliceFractions.length - 1]!).toBeLessThan(sliceFractions[0]!);
+      expect(sliceFractions[sliceFractions.length - 1]!).toBeGreaterThanOrEqual(0.25);
+    }
+  });
+
+  it('spotlight: a dominant central cell framed by symmetric bands and columns', () => {
+    // count=1 full, count=2 two equal halves along the longer axis
+    const one = generateLayout('spotlight', 1, 1.78);
+    expectBoxClose(one[0]!, innerRect(1.78));
+    const twoWide = generateLayout('spotlight', 2, 1.78);
+    expect(twoWide[0]!.w).toBeCloseTo(twoWide[1]!.w, 9);
+    expect(twoWide[0]!.h).toBeCloseTo(innerRect(1.78).h, 9);
+    expect(twoWide[0]!.y).toBeCloseTo(twoWide[1]!.y, 9);
+    const twoTall = generateLayout('spotlight', 2, 0.5625);
+    expect(twoTall[0]!.h).toBeCloseTo(twoTall[1]!.h, 9);
+    expect(twoTall[0]!.w).toBeCloseTo(innerRect(0.5625).w, 9);
+    expect(twoTall[0]!.x).toBeCloseTo(twoTall[1]!.x, 9);
+    // count=3: the middle strip is the widest
+    const three = generateLayout('spotlight', 3, 1.78);
+    expect(three[1]!.w).toBeGreaterThan(three[0]!.w);
+    expect(three[0]!.w).toBeCloseTo(three[2]!.w, 9);
+
+    for (const aspect of [0.5625, 1, 1.78, 2.333]) {
+      const inner = innerRect(aspect);
+      const cx = inner.x + inner.w / 2;
+      const cy = inner.y + inner.h / 2;
+      for (const n of [5, 6, 7, 9, 12, 15, 24]) {
+        const cells = generateLayout('spotlight', n, aspect);
+        const tag = `spotlight n=${n} a=${aspect}`;
+        expectValidLayout(cells, n, tag);
+        const areas = cells.map((c) => c.w * c.h);
+        const maxArea = Math.max(...areas);
+        const centerCells = cells.filter(
+          (c) => c.x < cx && c.x + c.w > cx && c.y < cy && c.y + c.h > cy,
+        );
+        expect(centerCells.length, `${tag} single centre`).toBe(1);
+        const centre = centerCells[0]!;
+        expect(centre.w * centre.h, `${tag} centre largest`).toBeCloseTo(maxArea, 12);
+        expect(centre.w, `${tag} centre wide enough`).toBeGreaterThan(inner.w * 0.3);
+        expect(centre.h, `${tag} centre tall enough`).toBeGreaterThan(inner.h * 0.3);
+      }
+      // odd ring counts (5, 7, 9) produce a mirror-symmetric composition on both axes
+      for (const n of [5, 7, 9]) {
+        const cells = generateLayout('spotlight', n, aspect);
+        for (const c of cells) {
+          const tol = 1e-6;
+          const mirroredX = cells.some(
+            (o) =>
+              Math.abs(o.x - (1 - (c.x + c.w))) < tol &&
+              Math.abs(o.y - c.y) < tol &&
+              Math.abs(o.w - c.w) < tol &&
+              Math.abs(o.h - c.h) < tol,
+          );
+          const mirroredY = cells.some(
+            (o) =>
+              Math.abs(o.y - (1 - (c.y + c.h))) < tol &&
+              Math.abs(o.x - c.x) < tol &&
+              Math.abs(o.h - c.h) < tol &&
+              Math.abs(o.w - c.w) < tol,
+          );
+          expect(mirroredX, `spotlight n=${n} a=${aspect} mirror x`).toBe(true);
+          expect(mirroredY, `spotlight n=${n} a=${aspect} mirror y`).toBe(true);
+        }
+      }
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -444,9 +888,23 @@ describe('generateLayout(auto)', () => {
       { count: 12, aspect: 1, expected: 'bento' },
       { count: 12, aspect: 0.5625, expected: 'bento' },
       { count: 13, aspect: 0.5625, expected: 'grid' }, // prime, tall
-      { count: 15, aspect: 0.5625, expected: 'bento' },
-      { count: 16, aspect: 1, expected: 'bento' },
+      { count: 15, aspect: 0.5625, expected: 'columns' }, // tall, multiple of 3 and >= 15
+      { count: 16, aspect: 1, expected: 'tiles' }, // perfect square on square-ish canvas
+      { count: 12, aspect: 0.5625, expected: 'bento' },
+      { count: 10, aspect: 1, expected: 'columns' },
+      { count: 10, aspect: 1.333, expected: 'columns' },
+      { count: 14, aspect: 1, expected: 'columns' },
+      { count: 9, aspect: 21 / 9, expected: 'spotlight' }, // ultra-wide, small count
+      { count: 8, aspect: 2.333, expected: 'spotlight' },
+      { count: 10, aspect: 2.333, expected: 'spotlight' },
+      { count: 12, aspect: 21 / 9, expected: 'cinema' }, // many frames → cinema on ultra-wide
+      { count: 11, aspect: 21 / 9, expected: 'stairs' }, // prime, wide
+      { count: 6, aspect: 2.333, expected: 'bento' },
       { count: 24, aspect: 1.78, expected: 'cinema' },
+      { count: 18, aspect: 0.5625, expected: 'columns' },
+      { count: 24, aspect: 0.5625, expected: 'columns' },
+      { count: 20, aspect: 1, expected: 'bento' },
+      { count: 16, aspect: 1.333, expected: 'tiles' },
     ];
     for (const { count, aspect, expected } of cases) {
       const autoA = generateLayout('auto', count, aspect);
@@ -459,6 +917,117 @@ describe('generateLayout(auto)', () => {
         geometrySignature(autoA),
       );
     }
+  });
+
+  it('never picks the overlapping fan preset', () => {
+    for (const aspect of [0.5, 0.5625, 0.75, 1, 1.333, 1.78, 2.0, 2.333]) {
+      for (let count = 2; count <= 24; count++) {
+        const auto = generateLayout('auto', count, aspect);
+        const fan = generateLayout('fan', count, aspect);
+        expect(geometrySignature(auto), `auto != fan n=${count} a=${aspect}`).not.toBe(
+          geometrySignature(fan),
+        );
+        // auto layouts never overlap for counts/aspects where fan does
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// cell rotation (presets & layout edits)
+// ---------------------------------------------------------------------------
+
+describe('cell rotation', () => {
+  it('non-fan presets never set rotation', () => {
+    for (const preset of PRESETS) {
+      if (preset.id === 'fan') continue;
+      for (const count of [1, 5, 12]) {
+        for (const aspect of [0.5625, 1, 1.78]) {
+          for (const c of generateLayout(preset.id, count, aspect)) {
+            expect(c.rotation ?? 0, `${preset.id} n=${count} a=${aspect}`).toBe(0);
+          }
+        }
+      }
+    }
+  });
+
+  it('fan tilts cards into a fan: monotonic angles spread from one side to the other within ±45°', () => {
+    for (const aspect of [0.5, 0.5625, 1, 1.78, 2.333]) {
+      // count=1 stays a plain, unrotated cell
+      const one = generateLayout('fan', 1, aspect);
+      expect(one[0]!.rotation ?? 0).toBe(0);
+      const horizontal = aspect >= 0.85;
+      for (const n of [2, 3, 5, 8, 12, 24]) {
+        const cells = generateLayout('fan', n, aspect);
+        const tag = `fan n=${n} a=${aspect}`;
+        for (const c of cells) {
+          expect(typeof c.rotation, tag).toBe('number');
+          expect(Number.isFinite(c.rotation), tag).toBe(true);
+          expect(Math.abs(c.rotation!), `${tag} |rotation| <= 45`).toBeLessThanOrEqual(45);
+        }
+        // both signs occur for n >= 2 (fan spreads to both sides)
+        expect(cells.some((c) => c.rotation! < -5), `${tag} negative side`).toBe(true);
+        expect(cells.some((c) => c.rotation! > 5), `${tag} positive side`).toBe(true);
+        // angles change monotonically along the fan axis
+        const axis = (c: CellLayout): number =>
+          horizontal ? c.x + c.w / 2 : c.y + c.h / 2;
+        const along = [...cells].sort((a, b) => axis(a) - axis(b));
+        for (let i = 1; i < along.length; i++) {
+          const prev = along[i - 1]!.rotation!;
+          const cur = along[i]!.rotation!;
+          if (horizontal) expect(cur, `${tag} angles grow left→right`).toBeGreaterThanOrEqual(prev - 1e-9);
+          else expect(cur, `${tag} angles shrink top→bottom`).toBeLessThanOrEqual(prev + 1e-9);
+        }
+        // the outermost cards carry the largest tilt; the central card(s) are nearly straight
+        const mid = along[Math.floor((n - 1) / 2)]!;
+        expect(Math.abs(mid.rotation!), `${tag} centre straight-ish`).toBeLessThanOrEqual(
+          Math.abs(along[0]!.rotation!) + 1e-9,
+        );
+        if (n % 2 === 1) {
+          expect(mid.rotation, `${tag} odd fan centre exactly straight`).toBe(0);
+        }
+        expect(Math.abs(along[0]!.rotation!), `${tag} left/top extreme tilt`).toBeGreaterThan(10);
+        expect(
+          Math.abs(along[along.length - 1]!.rotation!),
+          `${tag} right/bottom extreme tilt`,
+        ).toBeGreaterThan(10);
+        // rotated corners remain inside the margin box and the canvas
+        const env = rotatedEnvelope(cells, aspect);
+        const inner = innerRect(aspect);
+        expect(env.minX, `${tag} env left`).toBeGreaterThanOrEqual(inner.x - 1e-9);
+        expect(env.minY, `${tag} env top`).toBeGreaterThanOrEqual(inner.y - 1e-9);
+        expect(env.maxX, `${tag} env right`).toBeLessThanOrEqual(inner.x + inner.w + 1e-9);
+        expect(env.maxY, `${tag} env bottom`).toBeLessThanOrEqual(inner.y + inner.h + 1e-9);
+        expect(env.minX, `${tag} env >= 0`).toBeGreaterThanOrEqual(0);
+        expect(env.maxX, `${tag} env <= 1`).toBeLessThanOrEqual(1 + 1e-9);
+      }
+    }
+  });
+
+  it('addCellToLayout / removeCellFromLayout preserve rotation of existing cells', () => {
+    const input: CellLayout[] = [
+      { ...makeCell('a', 0.05, 0.05, 0.6, 0.4), rotation: 30 },
+      { ...makeCell('b', 0.05, 0.55, 0.3, 0.3), rotation: -15 },
+    ];
+    const snapshot = JSON.stringify(input);
+    const added = addCellToLayout(input, 'new', 'a', 1);
+    expect(JSON.stringify(input)).toBe(snapshot); // input untouched
+    expect(added.find((c) => c.cellId === 'a')!.rotation).toBe(30); // kept half keeps parent rotation
+    expect(added.find((c) => c.cellId === 'b')!.rotation).toBe(-15); // untouched cell keeps rotation
+    expect(added.find((c) => c.cellId === 'new')!.rotation ?? 0).toBe(0); // new cell starts straight
+    // splitting plain cells does not invent any rotation
+    const plain = addCellToLayout([makeCell('p', 0.1, 0.1, 0.4, 0.4)], 'q', undefined, 1);
+    expect(plain.every((c) => (c.rotation ?? 0) === 0)).toBe(true);
+    const removed = removeCellFromLayout(added, 'new', 1);
+    expect(removed.map((c) => [c.cellId, c.rotation])).toEqual([
+      ['a', 30],
+      ['b', -15],
+    ]);
+    // removing a rotated cell leaves the others intact
+    const removed2 = removeCellFromLayout(input, 'a', 1);
+    expect(removed2).toHaveLength(1);
+    expect(removed2[0]!.cellId).toBe('b');
+    expect(removed2[0]!.rotation).toBe(-15);
   });
 });
 
@@ -721,12 +1290,12 @@ describe('lerpColor', () => {
 // ---------------------------------------------------------------------------
 
 describe('evaluateCrop', () => {
-  const base: CropState = { zoom: 1.2, offsetX: 0.1, offsetY: -0.05 };
-  const crop0: CropState = { zoom: 1, offsetX: 0, offsetY: 0 };
-  const crop1: CropState = { zoom: 2, offsetX: 0.4, offsetY: -0.2 };
-  const crop2: CropState = { zoom: 3, offsetX: 0.4, offsetY: 0.2 };
-  const late: CropState = { zoom: 2, offsetX: 0.5, offsetY: 0 };
-  const early: CropState = { zoom: 1.5, offsetX: 0.2, offsetY: 0.1 };
+  const base: CropState = { zoom: 1.2, offsetX: 0.1, offsetY: -0.05, mode: 'cover' };
+  const crop0: CropState = { zoom: 1, offsetX: 0, offsetY: 0, mode: 'cover' };
+  const crop1: CropState = { zoom: 2, offsetX: 0.4, offsetY: -0.2, mode: 'contain' };
+  const crop2: CropState = { zoom: 3, offsetX: 0.4, offsetY: 0.2, mode: 'stretch' };
+  const late: CropState = { zoom: 2, offsetX: 0.5, offsetY: 0, mode: 'contain' };
+  const early: CropState = { zoom: 1.5, offsetX: 0.2, offsetY: 0.1, mode: 'stretch' };
 
   const mediaKeys: Record<string, MediaKey[]> = {
     c1: [
@@ -749,7 +1318,7 @@ describe('evaluateCrop', () => {
     mediaKeys,
   });
 
-  it('returns a copy of the base crop when there are no media keys', () => {
+  it('returns a copy of the base crop with its fill mode when there are no media keys', () => {
     const snapshot = JSON.stringify(project);
     const result = evaluateCrop(project, 'c4', 1.23);
     expect(result).toEqual(base);
@@ -757,6 +1326,40 @@ describe('evaluateCrop', () => {
     result.zoom = 9;
     expect(project.cells.c4!.crop.zoom).toBe(base.zoom);
     expect(JSON.stringify(project)).toBe(snapshot);
+  });
+
+  it('keeps meta.crop.mode without keys and defaults legacy crops (no mode) to cover', () => {
+    const legacyProject = makeProject({
+      layoutKeys: [makeKey({ id: 'k0', time: 0, cells: [] })],
+      cells: {
+        legacy: { id: 'legacy', mediaId: null, crop: { zoom: 0.8, offsetX: 0.2, offsetY: -0.1 } },
+        contained: {
+          id: 'contained',
+          mediaId: 'm',
+          crop: { zoom: 1.4, offsetX: 0, offsetY: 0, mode: 'contain' },
+        },
+        stretched: {
+          id: 'stretched',
+          mediaId: 'm',
+          crop: { zoom: 0.5, offsetX: 0.1, offsetY: 0.2, mode: 'stretch' },
+        },
+      },
+    });
+    const legacy = evaluateCrop(legacyProject, 'legacy', 0);
+    expect(legacy).toEqual({ zoom: 0.8, offsetX: 0.2, offsetY: -0.1, mode: 'cover' });
+    expect(evaluateCrop(legacyProject, 'contained', 0)).toEqual({
+      zoom: 1.4,
+      offsetX: 0,
+      offsetY: 0,
+      mode: 'contain',
+    });
+    // zoom below 1 is preserved, not clamped
+    expect(evaluateCrop(legacyProject, 'stretched', 0)).toEqual({
+      zoom: 0.5,
+      offsetX: 0.1,
+      offsetY: 0.2,
+      mode: 'stretch',
+    });
   });
 
   it('falls back to DEFAULT_CROP for unknown cells and returns fresh objects', () => {
@@ -804,6 +1407,76 @@ describe('evaluateCrop', () => {
     const mid3 = evaluateCrop(project, 'c3', 0.5);
     const e3 = applyEasing('smooth', 0.5);
     expect(mid3.zoom).toBeCloseTo(lerp(base.zoom, early.zoom, e3), 10);
+  });
+
+  it('steps mode between keys: previous key (or base) inside a segment, key value at the key', () => {
+    // c1: key0 cover @0 → key1 contain @2 → key2 stretch @4
+    expect(evaluateCrop(project, 'c1', 0).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c1', 0.5).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c1', 1.999).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c1', 2).mode).toBe('contain');
+    expect(evaluateCrop(project, 'c1', 2.001).mode).toBe('contain');
+    expect(evaluateCrop(project, 'c1', 3).mode).toBe('contain');
+    expect(evaluateCrop(project, 'c1', 3.999).mode).toBe('contain');
+    expect(evaluateCrop(project, 'c1', 4).mode).toBe('stretch');
+    expect(evaluateCrop(project, 'c1', 10).mode).toBe('stretch');
+    // c2: base cover @0 → contain @2 (first key later)
+    expect(evaluateCrop(project, 'c2', -5).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c2', 0).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c2', 1).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c2', 1.999).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c2', 2).mode).toBe('contain');
+    expect(evaluateCrop(project, 'c2', 5).mode).toBe('contain');
+    // c3: base cover @0 → stretch @1
+    expect(evaluateCrop(project, 'c3', 0.5).mode).toBe('cover');
+    expect(evaluateCrop(project, 'c3', 1).mode).toBe('stretch');
+    // mode never blends into a third value mid-segment
+    for (const t of [0.25, 0.5, 1, 1.5, 2.5, 3.5]) {
+      expect(['cover', 'contain', 'stretch']).toContain(evaluateCrop(project, 'c1', t).mode);
+    }
+  });
+
+  it('interpolates zoom below 1 without clamping', () => {
+    const zoomKeys: Record<string, MediaKey[]> = {
+      low: [
+        { id: 'a', time: 0, crop: { zoom: 0.5, offsetX: 0, offsetY: 0, mode: 'cover' } },
+        { id: 'b', time: 2, crop: { zoom: 0.9, offsetX: 0.2, offsetY: 0, mode: 'cover' } },
+      ],
+    };
+    const p = makeProject({
+      layoutKeys: [makeKey({ id: 'k0', time: 0, cells: [] })],
+      cells: {
+        low: { id: 'low', mediaId: null, crop: { zoom: 1, offsetX: 0, offsetY: 0, mode: 'cover' } },
+      },
+      mediaKeys: zoomKeys,
+    });
+    expect(evaluateCrop(p, 'low', 0).zoom).toBe(0.5);
+    const e = applyEasing('smooth', 0.5);
+    const mid = evaluateCrop(p, 'low', 1);
+    expect(mid.zoom).toBeCloseTo(lerp(0.5, 0.9, e), 10);
+    expect(mid.zoom).toBeLessThan(1);
+    expect(evaluateCrop(p, 'low', 2).zoom).toBe(0.9);
+    expect(evaluateCrop(p, 'low', 2).offsetX).toBe(0.2);
+  });
+
+  it('treats keys without mode as cover for stepping and normalizes the output', () => {
+    const legacyKeys: Record<string, MediaKey[]> = {
+      k: [
+        { id: 'a', time: 0, crop: { zoom: 1, offsetX: 0, offsetY: 0 } },
+        { id: 'b', time: 2, crop: { zoom: 2, offsetX: 0, offsetY: 0 } },
+        { id: 'c', time: 4, crop: { zoom: 2, offsetX: 0, offsetY: 0, mode: 'contain' } },
+      ],
+    };
+    const p = makeProject({
+      layoutKeys: [makeKey({ id: 'k0', time: 0, cells: [] })],
+      cells: { k: { id: 'k', mediaId: null, crop: { zoom: 1, offsetX: 0, offsetY: 0 } } },
+      mediaKeys: legacyKeys,
+    });
+    expect(evaluateCrop(p, 'k', 1).mode).toBe('cover');
+    expect(evaluateCrop(p, 'k', 2)).toEqual({ zoom: 2, offsetX: 0, offsetY: 0, mode: 'cover' });
+    expect(evaluateCrop(p, 'k', 3).mode).toBe('cover'); // stepped from the key at t=2
+    expect(evaluateCrop(p, 'k', 4)).toEqual({ zoom: 2, offsetX: 0, offsetY: 0, mode: 'contain' });
+    expect(evaluateCrop(p, 'k', 5).mode).toBe('contain');
   });
 
   it('never returns internal references', () => {
@@ -1225,6 +1898,162 @@ describe('evaluateScene', () => {
     expect(custom.shape.viewBox).not.toBe(customB.viewBox);
   });
 
+  it('interpolates rotation numerically between keys (0 → 90 gives 45 at a linear midpoint)', () => {
+    const keys = [
+      makeKey({
+        id: 'k0',
+        time: 0,
+        cells: [
+          { ...makeCell('a', 0.1, 0.1, 0.3, 0.3, S(0.05), 1), rotation: 0 },
+          { ...makeCell('b', 0.5, 0.1, 0.3, 0.3, S(0.05), 1), rotation: -30 },
+          makeCell('plain', 0.5, 0.5, 0.3, 0.3, S(0.05), 1), // missing rotation → 0
+        ],
+      }),
+      makeKey({
+        id: 'k1',
+        time: 2,
+        easing: 'linear',
+        cells: [
+          { ...makeCell('a', 0.2, 0.1, 0.3, 0.3, S(0.05), 1), rotation: 90 },
+          { ...makeCell('b', 0.5, 0.1, 0.3, 0.3, S(0.05), 1), rotation: 10 },
+          { ...makeCell('plain', 0.5, 0.5, 0.3, 0.3, S(0.05), 1), rotation: 20 },
+        ],
+      }),
+    ];
+    const project = makeProject({ layoutKeys: keys });
+    const snapshot = JSON.stringify(project);
+    const mid = evaluateScene(project, 1);
+    const byId = new Map(mid.cells.map((c) => [c.cellId, c]));
+    expect(byId.get('a')!.rotation).toBeCloseTo(45, 9);
+    expect(byId.get('b')!.rotation).toBeCloseTo(-10, 9);
+    expect(byId.get('plain')!.rotation).toBeCloseTo(10, 9);
+    // quarter points are linear for a linear segment
+    expect(evaluateScene(project, 0.5).cells.find((c) => c.cellId === 'a')!.rotation).toBeCloseTo(22.5, 9);
+    expect(evaluateScene(project, 1.5).cells.find((c) => c.cellId === 'a')!.rotation).toBeCloseTo(67.5, 9);
+    // sceneToCells carries the interpolated rotation
+    const midCells = sceneToCells(mid);
+    expect(midCells.find((c) => c.cellId === 'a')!.rotation).toBeCloseTo(45, 9);
+    expect(midCells.find((c) => c.cellId === 'b')!.rotation).toBeCloseTo(-10, 9);
+    // exact keys keep rotation exactly as stored (absent stays absent)
+    const at0 = evaluateScene(project, 0);
+    expect(at0.cells.map((c) => c.rotation)).toEqual([0, -30, undefined]);
+    expect(sceneToCells(at0)).toEqual(keys[0]!.cells);
+    expect('rotation' in sceneToCells(at0)[2]!).toBe(false);
+    const at2 = evaluateScene(project, 2);
+    expect(at2.cells.map((c) => c.rotation)).toEqual([90, 10, 20]);
+    expect(sceneToCells(at2)).toEqual(keys[1]!.cells);
+    // easing applies to rotation like to every other numeric property
+    const smoothKeys = [
+      makeKey({
+        id: 'k0',
+        time: 0,
+        cells: [{ ...makeCell('a', 0.1, 0.1, 0.3, 0.3, S(0.05), 1), rotation: 0 }],
+      }),
+      makeKey({
+        id: 'k1',
+        time: 2,
+        easing: 'smooth',
+        cells: [{ ...makeCell('a', 0.2, 0.1, 0.3, 0.3, S(0.05), 1), rotation: 90 }],
+      }),
+    ];
+    const smoothMid = evaluateScene(makeProject({ layoutKeys: smoothKeys }), 1);
+    expect(smoothMid.cells[0]!.rotation).toBeCloseTo(90 * applyEasing('smooth', 0.5), 9);
+    expect(JSON.stringify(project)).toBe(snapshot);
+  });
+
+  it('rotation for appearing/disappearing cells: pop/morph hold own/target, split blends', () => {
+    // pop / morph
+    for (const transition of ['pop', 'morph'] as const) {
+      const k0 = makeKey({
+        id: 'k0',
+        time: 0,
+        easing: 'linear',
+        transition: 'pop',
+        cells: [
+          { ...makeCell('common', 0.05, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 10 },
+          { ...makeCell('out', 0.4, 0.05, 0.3, 0.3, S(0.05), 1), rotation: -40 },
+        ],
+      });
+      const k1 = makeKey({
+        id: 'k1',
+        time: 2,
+        easing: 'linear',
+        transition,
+        cells: [
+          { ...makeCell('common', 0.05, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 50 },
+          { ...makeCell('in', 0.4, 0.55, 0.3, 0.3, S(0.05), 1), rotation: 35 },
+          makeCell('in0', 0.7, 0.55, 0.2, 0.2, S(0.05), 1), // no rotation → 0
+        ],
+      });
+      const project = makeProject({ layoutKeys: [k0, k1] });
+      for (const t of [0.4, 1, 1.6]) {
+        const e = t / 2;
+        const frame = evaluateScene(project, t);
+        const byId = new Map(frame.cells.map((c) => [c.cellId, c]));
+        expect(byId.get('common')!.rotation, `${transition} common`).toBeCloseTo(lerp(10, 50, e), 9);
+        expect(byId.get('out')!.rotation, `${transition} disappearing keeps own`).toBe(-40);
+        expect(byId.get('in')!.rotation, `${transition} appearing takes target`).toBe(35);
+        expect(byId.get('in0')!.rotation, `${transition} missing target → 0`).toBe(0);
+      }
+    }
+    // split
+    const k0 = makeKey({
+      id: 'k0',
+      time: 0,
+      easing: 'linear',
+      transition: 'pop',
+      cells: [
+        { ...makeCell('p', 0.05, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 10 },
+        { ...makeCell('out', 0.05, 0.55, 0.3, 0.3, S(0.05), 1), rotation: -30 },
+      ],
+    });
+    const k1 = makeKey({
+      id: 'k1',
+      time: 2,
+      easing: 'linear',
+      transition: 'split',
+      cells: [
+        { ...makeCell('p', 0.05, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 10 },
+        { ...makeCell('child', 0.4, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 50 },
+        { ...makeCell('far', 0.7, 0.7, 0.2, 0.2, S(0.05), 1), rotation: 80 },
+      ],
+    });
+    const project = makeProject({ layoutKeys: [k0, k1] });
+    for (const e of [0.2, 0.5, 0.8]) {
+      const frame = evaluateScene(project, 2 * e);
+      const byId = new Map(frame.cells.map((c) => [c.cellId, c]));
+      // appearing children blend from the parent cell's rotation to their target
+      expect(byId.get('child')!.rotation, 'split child').toBeCloseTo(lerp(10, 50, e), 9);
+      expect(byId.get('far')!.rotation, 'split far child').toBeCloseTo(lerp(10, 80, e), 9);
+      // disappearing cell blends from its own rotation to the nearest common cell's rotation
+      expect(byId.get('out')!.rotation, 'split leaving').toBeCloseTo(lerp(-30, 10, e), 9);
+    }
+    // defaults: missing source rotation → starts from 0; missing target → ends at 0
+    const plainSplit = makeProject({
+      layoutKeys: [
+        makeKey({ id: 'k0', time: 0, cells: [makeCell('p', 0.05, 0.05, 0.3, 0.3, S(0.05), 1)] }),
+        makeKey({
+          id: 'k1',
+          time: 2,
+          easing: 'linear',
+          transition: 'split',
+          cells: [
+            makeCell('p', 0.05, 0.05, 0.3, 0.3, S(0.05), 1),
+            { ...makeCell('child', 0.4, 0.05, 0.3, 0.3, S(0.05), 1), rotation: 60 },
+            makeCell('child0', 0.7, 0.05, 0.2, 0.2, S(0.05), 1),
+          ],
+        }),
+      ],
+    });
+    const mid = evaluateScene(plainSplit, 1);
+    const midById = new Map(mid.cells.map((c) => [c.cellId, c]));
+    expect(midById.get('child')!.rotation).toBeCloseTo(30, 9);
+    expect(midById.get('child0')!.rotation).toBeCloseTo(0, 9);
+    // when no key carries rotation, interpolated common cells still evaluate to numeric 0
+    const baseMid = evaluateScene(baseProject(), 1);
+    expect(baseMid.cells.every((c) => c.rotation === 0)).toBe(true);
+  });
+
   it('supports spring easing with overshoot while keeping cells finite and inside the canvas', () => {
     const keys = [
       makeKey({
@@ -1381,6 +2210,23 @@ describe('evaluateScene', () => {
     expect(evaluateScene(project, 1).canvasAspect).toBe(0.05);
   });
 
+  it('exact keys preserve stored rotation (and its absence) through sceneToCells', () => {
+    const keys = baseSceneKeys();
+    keys[0]!.cells[0]!.rotation = 33;
+    keys[2]!.cells[1]!.rotation = -12.5;
+    const project = baseProject(keys);
+    const at0 = evaluateScene(project, 0);
+    expect(at0.cells[0]!.rotation).toBe(33);
+    expect('rotation' in at0.cells[1]!).toBe(false);
+    const cells0 = sceneToCells(at0);
+    expect(cells0[0]!.rotation).toBe(33);
+    expect('rotation' in cells0[1]!).toBe(false);
+    expect(cells0).toEqual(keys[0]!.cells);
+    const at4 = evaluateScene(project, 4);
+    expect(at4.cells[1]!.rotation).toBe(-12.5);
+    expect(sceneToCells(at4)).toEqual(keys[2]!.cells);
+  });
+
   it('sceneToCells copies only layout fields and clones shapes', () => {
     const frame = evaluateScene(baseProject(), 0);
     const cells = sceneToCells(frame);
@@ -1401,10 +2247,124 @@ describe('evaluateScene', () => {
 // Shapes
 // ---------------------------------------------------------------------------
 
+type Pt = [number, number];
+
+/** Minimal absolute-command SVG path flattener for M/L/C/Q/Z (enough for the built-ins). */
+function flattenPath(d: string, steps = 16): Pt[] {
+  const tokens = d.match(/[a-zA-Z]|-?\d*\.?\d+(?:e[-+]?\d+)?/gi) ?? [];
+  let i = 0;
+  let cmd = '';
+  let cur: Pt = [0, 0];
+  let start: Pt = [0, 0];
+  const pts: Pt[] = [];
+  const num = (): number => Number(tokens[i++]);
+  while (i < tokens.length) {
+    if (/^[a-zA-Z]$/.test(tokens[i]!)) cmd = tokens[i++]!;
+    if (cmd === 'M') {
+      cur = [num(), num()];
+      start = cur;
+      pts.push([...cur]);
+      cmd = 'L';
+    } else if (cmd === 'L') {
+      cur = [num(), num()];
+      pts.push([...cur]);
+    } else if (cmd === 'C') {
+      const c1: Pt = [num(), num()];
+      const c2: Pt = [num(), num()];
+      const p: Pt = [num(), num()];
+      const p0 = cur;
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const u = 1 - t;
+        pts.push([
+          u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p[0],
+          u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p[1],
+        ]);
+      }
+      cur = p;
+    } else if (cmd === 'Q') {
+      const c1: Pt = [num(), num()];
+      const p: Pt = [num(), num()];
+      const p0 = cur;
+      for (let k = 1; k <= steps; k++) {
+        const t = k / steps;
+        const u = 1 - t;
+        pts.push([
+          u * u * p0[0] + 2 * u * t * c1[0] + t * t * p[0],
+          u * u * p0[1] + 2 * u * t * c1[1] + t * t * p[1],
+        ]);
+      }
+      cur = p;
+    } else if (cmd === 'Z' || cmd === 'z') {
+      cur = start;
+    } else {
+      throw new Error(`flattenPath: unsupported command ${cmd}`);
+    }
+  }
+  if (pts.length > 1) {
+    const a = pts[0]!;
+    const b = pts[pts.length - 1]!;
+    if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-9) pts.pop();
+  }
+  return pts;
+}
+
+function segmentsCross(p1: Pt, p2: Pt, p3: Pt, p4: Pt): boolean {
+  const sub = (a: Pt, b: Pt): Pt => [a[0] - b[0], a[1] - b[1]];
+  const cross = (a: Pt, b: Pt): number => a[0] * b[1] - a[1] * b[0];
+  const d1 = cross(sub(p4, p3), sub(p1, p3));
+  const d2 = cross(sub(p4, p3), sub(p2, p3));
+  const d3 = cross(sub(p2, p1), sub(p3, p1));
+  const d4 = cross(sub(p2, p1), sub(p4, p1));
+  return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
+}
+
+/** True when the closed polygon has no crossings between non-adjacent edges. */
+function isSimpleClosedPath(pts: Pt[]): boolean {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      if (segmentsCross(pts[i]!, pts[(i + 1) % n]!, pts[j]!, pts[(j + 1) % n]!)) return false;
+    }
+  }
+  return true;
+}
+
+function polygonAreaAndCentroid(pts: Pt[]): { area: number; cx: number; cy: number } {
+  let a2 = 0;
+  let cx = 0;
+  let cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i]!;
+    const b = pts[(i + 1) % pts.length]!;
+    const cross = a[0] * b[1] - b[0] * a[1];
+    a2 += cross;
+    cx += (a[0] + b[0]) * cross;
+    cy += (a[1] + b[1]) * cross;
+  }
+  const area = Math.abs(a2) / 2;
+  return { area, cx: cx / (3 * a2), cy: cy / (3 * a2) };
+}
+
 describe('SHAPE_OPTIONS and BUILTIN_SHAPE_PATHS', () => {
   it('exposes the expected shape options with i18n keys', () => {
     const ids = SHAPE_OPTIONS.map((s) => s.id);
-    expect(ids).toEqual(['rect', 'round', 'ellipse', 'pill', 'arch', 'heart', 'star', 'blob']);
+    expect(ids).toEqual([
+      'rect',
+      'round',
+      'ellipse',
+      'pill',
+      'arch',
+      'heart',
+      'star',
+      'blob',
+      'diamond',
+      'hexagon',
+      'triangle',
+      'leaf',
+      'flower',
+    ]);
     for (const opt of SHAPE_OPTIONS) {
       expect(opt.kind).toBe(opt.id);
       expect(opt.shape.kind).toBe(opt.kind);
@@ -1414,8 +2374,20 @@ describe('SHAPE_OPTIONS and BUILTIN_SHAPE_PATHS', () => {
     expect(round.shape).toEqual({ kind: 'round', radius: 0.055 });
   });
 
-  it('provides closed, valid 100x100 SVG paths for arch, heart, star and blob', () => {
-    for (const kind of ['arch', 'heart', 'star', 'blob'] as const) {
+  const PATH_KINDS = [
+    'arch',
+    'heart',
+    'star',
+    'blob',
+    'diamond',
+    'hexagon',
+    'triangle',
+    'leaf',
+    'flower',
+  ] as const;
+
+  it('provides closed, valid 100x100 SVG paths for every built-in shape', () => {
+    for (const kind of PATH_KINDS) {
       const builtin = BUILTIN_SHAPE_PATHS[kind];
       expect(builtin, kind).toBeDefined();
       expect(builtin!.viewBox).toEqual([0, 0, 100, 100]);
@@ -1425,20 +2397,142 @@ describe('SHAPE_OPTIONS and BUILTIN_SHAPE_PATHS', () => {
       expect(d).not.toMatch(/NaN|undefined|Infinity/);
       // only path command letters and numbers
       expect(d).toMatch(/^[MmLlHhVvCcSsQqTtAaZz0-9eE.,+\-\s]+$/);
-      // coordinates stay inside the 100x100 viewBox
+      // coordinates (including control points) stay inside the 100x100 viewBox
       const numbers = (d.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
       expect(numbers.length).toBeGreaterThan(6);
       for (const num of numbers) {
-        expect(Number.isFinite(num)).toBe(true);
-        expect(num).toBeGreaterThanOrEqual(0);
-        expect(num).toBeLessThanOrEqual(100);
+        expect(Number.isFinite(num), kind).toBe(true);
+        expect(num, kind).toBeGreaterThanOrEqual(0);
+        expect(num, kind).toBeLessThanOrEqual(100);
       }
       // sizeable: the path spans most of the viewBox
-      expect(Math.max(...numbers)).toBeGreaterThan(85);
+      expect(Math.max(...numbers), kind).toBeGreaterThan(85);
+      // every shape option with the same kind uses the built-in path
+      expect(SHAPE_OPTIONS.find((o) => o.kind === kind), kind).toBeDefined();
     }
     // heart and star have multiple curve/line segments (not degenerate blobs)
     expect((BUILTIN_SHAPE_PATHS.heart!.d.match(/C/g) ?? []).length).toBeGreaterThanOrEqual(4);
     expect((BUILTIN_SHAPE_PATHS.star!.d.match(/L/g) ?? []).length).toBeGreaterThanOrEqual(8);
+    // the new shapes are distinct paths
+    const newDs = ['diamond', 'hexagon', 'triangle', 'leaf', 'flower'].map(
+      (k) => BUILTIN_SHAPE_PATHS[k as keyof typeof BUILTIN_SHAPE_PATHS]!.d,
+    );
+    expect(new Set(newDs).size).toBe(5);
+  });
+
+  it('built-in contours are simple closed curves with no self-intersections', () => {
+    for (const kind of PATH_KINDS) {
+      if (kind === 'arch') continue; // contains an SVG arc command (not flattened here)
+      const d = BUILTIN_SHAPE_PATHS[kind]!.d;
+      const pts = flattenPath(d, 24);
+      expect(pts.length, kind).toBeGreaterThanOrEqual(4);
+      expect(isSimpleClosedPath(pts), `${kind} simple`).toBe(true);
+      // closed outline: first and last flatten points differ (no duplicated closing point)
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      expect(Math.max(...xs) - Math.min(...xs), `${kind} width`).toBeGreaterThan(60);
+      expect(Math.max(...ys) - Math.min(...ys), `${kind} height`).toBeGreaterThan(80);
+      const { area } = polygonAreaAndCentroid(pts);
+      expect(area, `${kind} area`).toBeGreaterThan(2500);
+    }
+  });
+
+  it('new shapes have the intended geometry: regular hexagon, rhombus, upright triangle, leaf, 5-petal flower', () => {
+    const bbox = (kind: keyof typeof BUILTIN_SHAPE_PATHS): { minX: number; minY: number; maxX: number; maxY: number } => {
+      const pts = flattenPath(BUILTIN_SHAPE_PATHS[kind]!.d, 24);
+      const xs = pts.map((p) => p[0]);
+      const ys = pts.map((p) => p[1]);
+      return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
+    };
+    // diamond: symmetric rhombus, vertices near the edge midpoints
+    const dia = flattenPath(BUILTIN_SHAPE_PATHS.diamond!.d);
+    expect(dia.length).toBe(4);
+    const db = bbox('diamond');
+    expect(db.minX).toBeCloseTo(100 - db.maxX, 0);
+    expect(db.minY).toBeCloseTo(100 - db.maxY, 0);
+    // hexagon: 6 vertices, flat top/bottom, symmetric
+    const hex = flattenPath(BUILTIN_SHAPE_PATHS.hexagon!.d);
+    expect(hex.length).toBe(6);
+    const hb = bbox('hexagon');
+    expect(hb.minX).toBeCloseTo(100 - hb.maxX, 6);
+    expect(hb.minY).toBeCloseTo(100 - hb.maxY, 6);
+    expect(Math.abs(hex[1]![1] - hex[2]![1])).toBeLessThan(1e-6); // flat top edge
+    // triangle: upright (apex at top centre) and rounded (Q commands)
+    const triD = BUILTIN_SHAPE_PATHS.triangle!.d;
+    expect((triD.match(/Q/g) ?? []).length).toBe(3);
+    expect(triD).toContain('Q 50 0');
+    const tb = bbox('triangle');
+    expect((tb.minX + tb.maxX) / 2).toBeCloseTo(50, 0);
+    // leaf: pointed at top and bottom centre, bulging sides, tall and slender
+    const lb = bbox('leaf');
+    expect((lb.minX + lb.maxX) / 2).toBeCloseTo(50, 6);
+    expect(lb.maxY - lb.minY).toBeGreaterThan(90);
+    expect(lb.maxX - lb.minX).toBeGreaterThan(60);
+    expect(lb.minY).toBeLessThan(5);
+    expect(lb.maxY).toBeGreaterThan(95);
+    // flower: 5 petals → 5 local maxima of radius from the centre
+    const fpts = flattenPath(BUILTIN_SHAPE_PATHS.flower!.d, 24);
+    const radii = fpts.map((p) => Math.hypot(p[0] - 50, p[1] - 52.5));
+    let petals = 0;
+    for (let i = 0; i < radii.length; i++) {
+      const prev = radii[(i - 1 + radii.length) % radii.length]!;
+      const cur = radii[i]!;
+      const next = radii[(i + 1) % radii.length]!;
+      if (cur > 43 && cur >= prev && cur >= next) petals++;
+    }
+    expect(petals).toBe(5);
+  });
+
+  it('blob is an expressive asymmetric pebble, not a circle/ellipse', () => {
+    const d = BUILTIN_SHAPE_PATHS.blob!.d;
+    const pts = flattenPath(d, 24);
+    expect(pts.length).toBeGreaterThan(100);
+    expect(isSimpleClosedPath(pts)).toBe(true);
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    // fills the viewBox in both directions
+    expect(maxX - minX).toBeGreaterThan(85);
+    expect(maxY - minY).toBeGreaterThan(85);
+    const { area, cx, cy } = polygonAreaAndCentroid(pts);
+    expect(area).toBeGreaterThan(5000);
+    expect(area).toBeLessThan(8000);
+    // asymmetry: area centroid is clearly off the bounding-box centre
+    const bx = (minX + maxX) / 2;
+    const by = (minY + maxY) / 2;
+    expect(Math.hypot(cx - bx, cy - by)).toBeGreaterThan(2);
+
+    const row = (frac: number): { w: number; mid: number } => {
+      const y = minY + frac * (maxY - minY);
+      const xsAt: number[] = [];
+      for (let i = 0; i < pts.length; i++) {
+        const a = pts[i]!;
+        const b = pts[(i + 1) % pts.length]!;
+        if ((a[1] - y) * (b[1] - y) <= 0 && a[1] !== b[1]) {
+          const t = (y - a[1]) / (b[1] - a[1]);
+          xsAt.push(a[0] + t * (b[0] - a[0]));
+        }
+      }
+      const lo = Math.min(...xsAt);
+      const hi = Math.max(...xsAt);
+      return { w: hi - lo, mid: (hi + lo) / 2 };
+    };
+    // upper part is lopsided (the concave "bite" on the left pulls the midpoint aside)
+    expect(Math.abs(row(0.25).mid - bx)).toBeGreaterThan(5);
+    // width profile deviates clearly from the inscribed ellipse of the same bounding box
+    const rx = (maxX - minX) / 2;
+    const ry = (maxY - minY) / 2;
+    const fractions = [0.15, 0.25, 0.35, 0.5, 0.65, 0.75, 0.85];
+    let dev = 0;
+    for (const f of fractions) {
+      const y = minY + f * (maxY - minY);
+      const ellipseW = 2 * rx * Math.sqrt(Math.max(0, 1 - ((y - by) / ry) ** 2));
+      dev += Math.abs(row(f).w - ellipseW) / (2 * rx);
+    }
+    expect(dev / fractions.length).toBeGreaterThan(0.035);
   });
 });
 

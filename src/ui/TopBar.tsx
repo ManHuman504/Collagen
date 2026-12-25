@@ -2,20 +2,44 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpFromLine,
   Check,
+  Copy,
+  ExternalLink,
+  Heart,
   Image as ImageIcon,
   LoaderCircle,
+  Minus,
   Play,
   Plus,
   Redo2,
   Settings2,
+  ShieldCheck,
+  Sparkles,
+  Square,
   Undo2,
+  X,
 } from 'lucide-react';
 import { useEditorStore } from '../state/editorStore';
 import { useT } from '../i18n';
 import { usePreferencesStore } from '../state/preferencesStore';
+import { resolveKeybindings, formatBinding } from '../lib/keybindings';
 import { useSaveStatus, clearMediaStore } from '../state/persistence';
+import { useContentModals } from '../state/contentStore';
+import { openDonate } from '../lib/support';
 import { LogoMark } from './Logo';
 import { FormatPill } from './FormatPill';
+
+function isTauri(): boolean {
+  try {
+    return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+  } catch {
+    return false;
+  }
+}
+
+async function currentWindow() {
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  return getCurrentWindow();
+}
 
 export function TopBar() {
   const { t } = useT();
@@ -29,19 +53,53 @@ export function TopBar() {
   const setExportOpen = useEditorStore((s) => s.setExportOpen);
   const setPreferencesOpen = useEditorStore((s) => s.setPreferencesOpen);
   const renameProject = useEditorStore((s) => s.renameProject);
-  const resetProject = useEditorStore((s) => s.resetProject);
   const openPrefsSection = usePreferencesStore((s) => s.openSection);
   const saveStatus = useSaveStatus((s) => s.status);
+  const keybindings = usePreferencesStore((s) => s.keybindings);
+  const bindings = resolveKeybindings(keybindings);
+  const openReleaseNotes = useContentModals((s) => s.openReleaseNotes);
+  const openPrivacy = useContentModals((s) => s.openPrivacy);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [draft, setDraft] = useState(project.name);
+  const [tauri] = useState(isTauri);
+  const [maximized, setMaximized] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!editingName) setDraft(project.name);
   }, [project.name, editingName]);
+
+  useEffect(() => {
+    if (!tauri) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    (async () => {
+      try {
+        const win = await currentWindow();
+        const sync = async () => {
+          try {
+            const m = await win.isMaximized();
+            if (!disposed) setMaximized(m);
+          } catch {
+            /* ignore */
+          }
+        };
+        await sync();
+        unlisten = await win.onResized(() => {
+          void sync();
+        });
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [tauri]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -82,12 +140,32 @@ export function TopBar() {
     void clearMediaStore();
   };
 
+  const winAction = async (action: 'minimize' | 'toggle' | 'close') => {
+    try {
+      const win = await currentWindow();
+      if (action === 'minimize') await win.minimize();
+      else if (action === 'toggle') await win.toggleMaximize();
+      else await win.close();
+    } catch {
+      /* ignore */
+    }
+  };
+
   const displayName = draft || t('project.untitled');
   const inputCh = Math.min(34, Math.max(10, displayName.length + 1));
 
   return (
-    <header className="topbar">
-      <div className="topbar-left">
+    <header
+      className="topbar"
+      data-tauri-drag-region
+      onDoubleClick={(e) => {
+        if (!tauri) return;
+        const el = e.target as HTMLElement | null;
+        if (el?.closest('button, input, a')) return;
+        void winAction('toggle');
+      }}
+    >
+      <div className="topbar-left" data-tauri-drag-region>
         <div className="brand-menu-wrap" ref={menuRef}>
           <button
             type="button"
@@ -110,6 +188,19 @@ export function TopBar() {
                 role="menuitem"
                 onClick={() => {
                   setMenuOpen(false);
+                  openReleaseNotes();
+                }}
+              >
+                <Sparkles size={16} />
+                <span>{t('menu.whatsNew')}</span>
+              </button>
+              <div className="menu-divider" />
+              <button
+                type="button"
+                className="menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
                   openPrefsSection('general');
                   setPreferencesOpen(true);
                 }}
@@ -118,6 +209,31 @@ export function TopBar() {
                 <span>{t('menu.preferences')}</span>
               </button>
               <div className="menu-divider" />
+              <button
+                type="button"
+                className="menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openDonate();
+                }}
+              >
+                <Heart size={16} />
+                <span>{t('menu.support')}</span>
+                <ExternalLink size={12} className="menu-item-trailing" />
+              </button>
+              <button
+                type="button"
+                className="menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  openPrivacy();
+                }}
+              >
+                <ShieldCheck size={16} />
+                <span>{t('menu.privacy')}</span>
+              </button>
               <button
                 type="button"
                 className="menu-item"
@@ -135,7 +251,9 @@ export function TopBar() {
           )}
         </div>
 
-        <span className="topbar-slash">/</span>
+        <span className="topbar-slash" data-tauri-drag-region>
+          /
+        </span>
         <input
           ref={nameInputRef}
           className="project-name-input"
@@ -174,7 +292,7 @@ export function TopBar() {
         )}
       </div>
 
-      <div className="topbar-center">
+      <div className="topbar-center" data-tauri-drag-region>
         <div className="mode-switch" role="tablist" aria-label="mode">
           <button
             type="button"
@@ -200,11 +318,11 @@ export function TopBar() {
         <FormatPill />
       </div>
 
-      <div className="topbar-right">
+      <div className="topbar-right" data-tauri-drag-region>
         <button
           type="button"
           className="icon-btn"
-          title={`${t('action.undo')} · Ctrl+Z`}
+          title={`${t('action.undo')} · ${formatBinding(bindings.undo)}`}
           aria-label={t('action.undo')}
           disabled={pastLen === 0}
           onClick={undo}
@@ -214,7 +332,7 @@ export function TopBar() {
         <button
           type="button"
           className="icon-btn"
-          title={`${t('action.redo')} · Ctrl+Shift+Z`}
+          title={`${t('action.redo')} · ${formatBinding(bindings.redo)}`}
           aria-label={t('action.redo')}
           disabled={futureLen === 0}
           onClick={redo}
@@ -242,6 +360,38 @@ export function TopBar() {
           <ArrowUpFromLine size={15} />
           <span>{t('action.export')}</span>
         </button>
+
+        {tauri && (
+          <div className="window-controls">
+            <button
+              type="button"
+              className="window-btn"
+              title={t('window.minimize')}
+              aria-label={t('window.minimize')}
+              onClick={() => void winAction('minimize')}
+            >
+              <Minus size={16} />
+            </button>
+            <button
+              type="button"
+              className="window-btn"
+              title={maximized ? t('window.restore') : t('window.maximize')}
+              aria-label={maximized ? t('window.restore') : t('window.maximize')}
+              onClick={() => void winAction('toggle')}
+            >
+              {maximized ? <Copy size={13} /> : <Square size={13} />}
+            </button>
+            <button
+              type="button"
+              className="window-btn window-btn-close"
+              title={t('window.close')}
+              aria-label={t('window.close')}
+              onClick={() => void winAction('close')}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

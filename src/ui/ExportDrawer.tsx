@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Aperture,
   ArrowUpFromLine,
   Check,
   CircleAlert,
@@ -11,14 +12,18 @@ import {
 } from 'lucide-react';
 import type { ExportPhase, ExportProgress, ExportResult } from '../domain/types';
 import { useEditorStore } from '../state/editorStore';
+import { useAnalyticsStore } from '../state/analyticsStore';
 import { useT } from '../i18n';
 import type { TranslationKey } from '../i18n';
 import { ExportCancelledError, exportStill, exportVideo, isTauriRuntime } from '../export';
+import { exportLive } from '../export/live';
+import type { LiveVariant } from '../export/live';
+import { trackEvent } from '../lib/analytics';
 import { cleanNumber } from '../lib/geometry';
 
 type StillFormat = 'png' | 'jpeg' | 'pdf';
 type VideoFormat = 'mp4' | 'webm' | 'gif';
-type ExportTab = 'video' | 'frame';
+type ExportTab = 'video' | 'live' | 'frame';
 
 const STILL_WIDTHS = [
   { value: 1024, label: '1K' },
@@ -78,6 +83,11 @@ function ExportDrawerInner() {
   const [fps, setFps] = useState(30);
   const [videoQuality, setVideoQuality] = useState(0.85);
 
+  const [liveVariant, setLiveVariant] = useState<LiveVariant>('android');
+  const [liveWidth, setLiveWidth] = useState(1920);
+  const [liveFps, setLiveFps] = useState(30);
+  const [liveQuality, setLiveQuality] = useState(0.85);
+
   const defaultName = (project.name.trim() || t('app.name')).trim();
   const [fileName, setFileName] = useState(defaultName);
 
@@ -121,12 +131,19 @@ function ExportDrawerInner() {
   const sDims = stillDims(stillWidth, aspect);
   const vDims = evenVideoDims(videoWidth, aspect);
   const totalFrames = Math.max(1, Math.round(project.duration * fps));
+  const liveDims = evenVideoDims(liveWidth, aspect);
+  const liveDuration = Math.min(Math.max(0.2, project.duration), 3);
+  const liveFrames = Math.max(1, Math.round(liveDuration * liveFps));
 
   const effectiveTab: ExportTab = mode === 'motion' ? tab : 'frame';
   const ext =
     effectiveTab === 'video'
       ? extFor(videoFormat)
-      : extFor(stillFormat);
+      : effectiveTab === 'live'
+        ? liveVariant === 'apple'
+          ? 'jpg + .mov'
+          : 'jpg'
+        : extFor(stillFormat);
 
   const phaseText = (p: ExportProgress | null): string => {
     if (!p) return t('export.preparing');
@@ -160,6 +177,8 @@ function ExportDrawerInner() {
         },
         (p) => setProgress(p),
       );
+      trackEvent('export_success', { format: stillFormat, width: stillWidth, height: sDims.height });
+      useAnalyticsStore.getState().noteExportDone();
       setResult(res);
       setStatus('done');
       setProgress({ phase: 'done', ratio: 1 });
@@ -195,6 +214,47 @@ function ExportDrawerInner() {
         (p) => setProgress(p),
         ctrl.signal,
       );
+      trackEvent('export_success', { format: videoFormat, width: vDims.width, height: vDims.height });
+      useAnalyticsStore.getState().noteExportDone();
+      setResult(res);
+      setStatus('done');
+      setProgress({ phase: 'done', ratio: 1 });
+    } catch (err) {
+      if (err instanceof ExportCancelledError || ctrl.signal.aborted) {
+        setStatus('cancelled');
+        setProgress({ phase: 'cancelled', ratio: 0 });
+      } else {
+        setStatus('error');
+        setError(errorMessage(err));
+      }
+    } finally {
+      abortRef.current = null;
+    }
+  };
+
+  const runLive = async () => {
+    if (working) return;
+    setStatus('working');
+    setError(null);
+    setResult(null);
+    setProgress({ phase: 'preparing', ratio: 0 });
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    try {
+      const res = await exportLive(
+        project,
+        {
+          variant: liveVariant,
+          width: liveWidth,
+          fps: liveFps,
+          quality: liveQuality,
+          fileName: fileName.trim() || defaultName,
+        },
+        (p) => setProgress(p),
+        ctrl.signal,
+      );
+      trackEvent('export_success', { format: 'live', width: liveDims.width, height: liveDims.height });
+      useAnalyticsStore.getState().noteExportDone();
       setResult(res);
       setStatus('done');
       setProgress({ phase: 'done', ratio: 1 });
@@ -217,11 +277,16 @@ function ExportDrawerInner() {
 
   const onExport = () => {
     if (effectiveTab === 'video') void runVideo();
+    else if (effectiveTab === 'live') void runLive();
     else void runStill();
   };
 
   const videoDisabledInBrowser = !tauri && videoFormat !== 'webm';
-  const canExport = !working && !(effectiveTab === 'video' && videoDisabledInBrowser);
+  const liveDisabledInBrowser = !tauri;
+  const canExport =
+    !working &&
+    !(effectiveTab === 'video' && videoDisabledInBrowser) &&
+    !(effectiveTab === 'live' && liveDisabledInBrowser);
 
   const switchTab = (next: ExportTab) => {
     if (working || next === tab) return;
@@ -243,9 +308,11 @@ function ExportDrawerInner() {
             <p className="export-sub">
               {effectiveTab === 'video'
                 ? t('export.tab.video')
-                : mode === 'motion'
-                  ? `${t('export.frameNote')} · ${t('timeline.sec')} ${cleanNumber(playhead, 1)}`
-                  : t('export.stillNote')}
+                : effectiveTab === 'live'
+                  ? t('export.tab.live')
+                  : mode === 'motion'
+                    ? `${t('export.frameNote')} · ${t('timeline.sec')} ${cleanNumber(playhead, 1)}`
+                    : t('export.stillNote')}
             </p>
           </div>
           <button
@@ -270,6 +337,16 @@ function ExportDrawerInner() {
             >
               <Film size={15} />
               {t('export.tab.video')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={effectiveTab === 'live'}
+              className={effectiveTab === 'live' ? 'is-active' : ''}
+              onClick={() => switchTab('live')}
+            >
+              <Aperture size={15} />
+              {t('export.tab.live')}
             </button>
             <button
               type="button"
@@ -391,6 +468,111 @@ function ExportDrawerInner() {
                   {t('export.summary', { frames: totalFrames, duration: cleanNumber(project.duration, 1) })}
                 </span>
                 <span className="export-chip">{t('export.silent')}</span>
+              </div>
+            </>
+          ) : effectiveTab === 'live' ? (
+            <>
+              {!tauri && (
+                <div className="export-inline-note">
+                  <Info size={13} />
+                  <span>{t('export.liveInAppOnly')}</span>
+                </div>
+              )}
+              <div className="export-field">
+                <div className="field-label">{t('export.format')}</div>
+                <div className="format-cards two">
+                  {(['android', 'apple'] as LiveVariant[]).map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      disabled={working}
+                      className={`format-card${liveVariant === v ? ' is-active' : ''}`}
+                      onClick={() => {
+                        setLiveVariant(v);
+                        resetResult();
+                      }}
+                    >
+                      <strong>{t(v === 'android' ? 'export.liveAndroidTitle' : 'export.liveAppleTitle')}</strong>
+                      <small>{t(v === 'android' ? 'export.liveAndroidNote' : 'export.liveAppleNote')}</small>
+                    </button>
+                  ))}
+                </div>
+                <p className="export-detail-note">
+                  {t(liveVariant === 'android' ? 'export.liveAndroidDetail' : 'export.liveAppleDetail')}
+                </p>
+              </div>
+
+              <div className="export-field">
+                <div className="field-label-row">
+                  <span className="field-label">{t('export.resolution')}</span>
+                  <span className="field-value">
+                    {t('export.dimensions', { w: liveDims.width, h: liveDims.height })}
+                  </span>
+                </div>
+                <div className="segmented">
+                  {VIDEO_WIDTHS.map((r) => (
+                    <button
+                      key={r.value}
+                      type="button"
+                      disabled={working}
+                      className={liveWidth === r.value ? 'is-active' : ''}
+                      onClick={() => {
+                        setLiveWidth(r.value);
+                        resetResult();
+                      }}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="export-grid-two">
+                <div className="export-field">
+                  <div className="field-label">{t('export.fps')}</div>
+                  <div className="segmented compact">
+                    {[24, 30].map((v) => (
+                      <button
+                        key={v}
+                        type="button"
+                        disabled={working}
+                        className={liveFps === v ? 'is-active' : ''}
+                        onClick={() => {
+                          setLiveFps(v);
+                          resetResult();
+                        }}
+                      >
+                        {v}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="export-field">
+                  <div className="field-label-row">
+                    <span className="field-label">{t('export.quality')}</span>
+                    <span className="field-value">{Math.round(liveQuality * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1}
+                    step={0.01}
+                    value={liveQuality}
+                    disabled={working}
+                    onChange={(e) => {
+                      setLiveQuality(Number(e.target.value));
+                      resetResult();
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="export-summary-row">
+                <span className="export-chip">
+                  <Clock3 size={13} />
+                  {t('export.summary', { frames: liveFrames, duration: cleanNumber(liveDuration, 1) })}
+                </span>
+                <span className="export-chip">{t('export.liveMax')}</span>
               </div>
             </>
           ) : (
@@ -576,7 +758,7 @@ function ExportDrawerInner() {
           )}
 
           <div className="export-actions">
-            {working && effectiveTab === 'video' && (
+            {working && (effectiveTab === 'video' || effectiveTab === 'live') && (
               <button type="button" className="btn-soft btn-danger-soft" onClick={cancelExport}>
                 {t('export.cancel')}
               </button>

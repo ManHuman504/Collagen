@@ -1,11 +1,26 @@
 /**
  * Canvas 2D-рендерер кадра «Коллагена».
  *
- * Рисует один кадр (превью или экспортный) в переданный 2D-контекст:
+ * Рисует один кадр (превью, playback или экспортный) в переданный 2D-контекст:
  * фон → canvas коллажа (contain в кадр) → ячейки в порядке z с клипом по форме,
- * вписыванием медиа (cover + crop/zoom) и плейсхолдером для незагруженных медиа.
+ * вписыванием медиа (cover/contain/stretch + crop/zoom, включая zoom < 1)
+ * и плейсхолдером для незагруженных медиа.
  *
- * Кэш медиа живёт на уровне модуля (изображения и скрытые <video> по `asset.url`),
+ * Режимы (RenderOptions):
+ *  - export  (по умолчанию): видео ставятся на паузу и получают точный seek на нужное время;
+ *  - preview (preview: true, playing не задан): пауза всех кэшированных видео, фоновый seek
+ *    с показом последнего удачного кадра (снимка) на время поиска;
+ *  - playing (playing: true): видео играют сами (play/loop), синхронизируются с таймлайном
+ *    без seek на каждом кадре — плавное воспроизведение без лагов.
+ *
+ * Live Photo (asset.kind === 'image', asset.live): при scene.time > 0.001 рисуется
+ * движущаяся часть из asset.live.videoUrl, при scene.time <= 0.001 — статичный кадр asset.url.
+ *
+ * Ячейки с `rotation` (градусы по часовой стрелке) рисуются повёрнутыми вокруг центра своего
+ * не повёрнутого bbox: клип формы, медиа (cover/contain/stretch + crop) и плейсхолдер — всё в
+ * локальных координатах повёрнутого контекста; на соседние ячейки поворот не влияет.
+ *
+ * Кэш медиа живёт на уровне модуля (изображения и скрытые <video> по URL),
  * поэтому повторные кадры не пересоздают декодеры. `clearMediaCache()` освобождает ресурсы.
  */
 import { BUILTIN_SHAPE_PATHS } from '../domain';
@@ -13,9 +28,16 @@ import type { MediaAsset, Project, SceneCell, SceneFrame, ShapeSpec } from '../d
 
 export interface RenderOptions {
   preview?: boolean;
+  /**
+   * Идёт воспроизведение таймлайна: видео-источники (включая Live-часть Live Photo)
+   * играют через video.play() с loop и синхронизируются с временем сцены без seek на каждый кадр.
+   */
+  playing?: boolean;
 }
 
 type ViewBox = [number, number, number, number];
+type RenderMode = 'export' | 'preview' | 'playing';
+type FillMode = 'cover' | 'contain' | 'stretch';
 
 interface SvgShapeDef {
   d: string;
@@ -39,6 +61,16 @@ const VIDEO_METADATA_TIMEOUT_MS = 9000;
 const SEEK_EPSILON = 0.03;
 /** В превью допускаем чуть больший люфт, чтобы не дёргать seek на каждом кадре. */
 const PREVIEW_SEEK_EPSILON = 0.05;
+/** Live Photo: до этого времени показывается статичный кадр, после — движущаяся часть (с). */
+const LIVE_STILL_EPSILON = 0.001;
+/** В режиме воспроизведения позицию подтягиваем, только если расхождение больше этого порога (с). */
+const PLAYBACK_DRIFT_TOLERANCE = 0.25;
+/** Границы зума: zoom может быть < 1 («воздух» вокруг картинки), но не вырождаться. */
+const MIN_ZOOM = 0.01;
+const MAX_ZOOM = 20;
+
+/** Максимальная сторона снимка последнего кадра (экономия памяти). */
+const SNAPSHOT_MAX_SIDE = 1920;
 
 const builtinShapes = (BUILTIN_SHAPE_PATHS ?? {}) as unknown as Record<string, SvgShapeDef | undefined>;
 
@@ -58,6 +90,15 @@ function isValidViewBox(vb: unknown): vb is ViewBox {
     (vb[2] as number) > 0 &&
     (vb[3] as number) > 0
   );
+}
+
+/**
+ * Режим заполнения ячейки. Читаем структурно: поле `CropState.mode` может отсутствовать
+ * (старые проекты / ещё не обновлённый домен) — тогда это 'cover'.
+ */
+function readFillMode(crop: unknown): FillMode {
+  const mode = crop && typeof crop === 'object' ? (crop as { mode?: unknown }).mode : undefined;
+  return mode === 'contain' || mode === 'stretch' || mode === 'cover' ? mode : 'cover';
 }
 
 // ---------------------------------------------------------------------------
@@ -95,6 +136,8 @@ interface VideoEntry {
   /** Снимок последнего удачного кадра видео (для превью, пока идёт seek). */
   snapshot: HTMLCanvasElement | null;
   hasSnapshot: boolean;
+  /** Токен последней синхронизации в режиме воспроизведения (не чаще раза за кадр). */
+  lastSyncToken: number;
 }
 
 type MediaEntry = ImageEntry | VideoEntry;
@@ -184,6 +227,7 @@ function getVideoEntry(url: string): VideoEntry {
   video.defaultMuted = true;
   video.playsInline = true;
   video.preload = 'auto';
+  video.loop = false;
   video.setAttribute('muted', '');
   video.setAttribute('playsinline', '');
   video.setAttribute('webkit-playsinline', '');
@@ -207,6 +251,7 @@ function getVideoEntry(url: string): VideoEntry {
     previewDeferTimer: null,
     snapshot: null,
     hasSnapshot: false,
+    lastSyncToken: 0,
   };
 
   entry.promise = new Promise<boolean>((resolve) => {
@@ -286,6 +331,7 @@ export function clearMediaCache(): void {
 /**
  * Убирает из кэша медиа, которых больше нет в проекте (например, после удаления ассета):
  * иначе скрытые <video> и декодеры копились бы до перезапуска приложения.
+ * Для Live Photo учитываются оба URL: still (`asset.url`) и motion (`asset.live.videoUrl`).
  */
 function pruneMediaCache(activeUrls: Set<string>): void {
   for (const [url, entry] of [...imageCache]) {
@@ -297,7 +343,7 @@ function pruneMediaCache(activeUrls: Set<string>): void {
 }
 
 // ---------------------------------------------------------------------------
-// Загрузка и seek видео
+// Загрузка и seek видео (экспорт / паузное превью)
 // ---------------------------------------------------------------------------
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -431,13 +477,10 @@ function enqueueExportSeek(entry: VideoEntry, target: number, timeoutMs: number)
   return run;
 }
 
-/** Максимальная сторона снимка последнего кадра (экономия памяти). */
-const SNAPSHOT_MAX_SIDE = 1920;
-
 /**
  * Сохраняет последний удачный кадр видео в отдельный canvas.
- * Нужен только превью: пока видео находится в состоянии seeking (readyState падает до HAVE_METADATA),
- * превью-кадр рисуется из снимка, а не превращается в тёмный плейсхолдер.
+ * Нужен только превью/playback: пока видео находится в состоянии seeking (readyState падает
+ * до HAVE_METADATA), кадр рисуется из снимка, а не превращается в тёмный плейсхолдер.
  */
 function captureVideoSnapshot(entry: VideoEntry, video: HTMLVideoElement): void {
   const vw = video.videoWidth;
@@ -505,37 +548,224 @@ function requestPreviewSeek(entry: VideoEntry, target: number, defer: boolean): 
   launchPreviewJob(entry);
 }
 
+// ---------------------------------------------------------------------------
+// Плавное воспроизведение (playing)
+// ---------------------------------------------------------------------------
+
+let playbackTokenSeq = 0;
+
+function startPlayback(video: HTMLVideoElement): void {
+  try {
+    if (typeof video.play !== 'function') return;
+    const result = video.play() as Promise<void> | undefined;
+    if (result && typeof result.catch === 'function') {
+      result.catch(() => undefined);
+    }
+  } catch {
+    /* Автовоспроизведение может быть запрещено политикой — покажем снимок/плейсхолдер. */
+  }
+}
+
+function pauseVideo(video: HTMLVideoElement): void {
+  try {
+    video.pause();
+  } catch {
+    /* noop */
+  }
+}
+
+function setVideoLoop(video: HTMLVideoElement, loop: boolean): void {
+  try {
+    if (video.loop !== loop) video.loop = loop;
+  } catch {
+    /* noop */
+  }
+}
+
+/** Ставит на паузу все кэшированные видео (паузное превью после playback). */
+function pauseAllCachedVideos(): void {
+  for (const entry of videoCache.values()) {
+    const video = entry.video;
+    if (!video.paused) pauseVideo(video);
+    setVideoLoop(video, false);
+  }
+}
+
+/** Гасит фоновые seek'и и останавливает видео перед точным экспортным кадром. */
+function prepareVideoForExactFrame(entry: VideoEntry): void {
+  const video = entry.video;
+  pauseVideo(video);
+  setVideoLoop(video, false);
+  entry.previewTarget = null;
+  if (entry.previewDeferTimer !== null) {
+    clearTimeout(entry.previewDeferTimer);
+    entry.previewDeferTimer = null;
+  }
+}
+
+/** Останавливает видео, которые не участвовали в текущем кадре playback-режима. */
+function pauseUnusedPlayingVideos(token: number): void {
+  for (const entry of videoCache.values()) {
+    if (entry.lastSyncToken === token) continue;
+    const video = entry.video;
+    if (!video.paused) pauseVideo(video);
+  }
+}
+
+/** Расхождение позиций с учётом зацикливания (loop): у конца и начала шкалы разрыв минимален. */
+function playbackDrift(current: number, target: number, duration: number): number {
+  const diff = Math.abs(current - target);
+  if (duration > 0) return Math.min(diff, Math.abs(duration - diff));
+  return diff;
+}
+
+/**
+ * Синхронизирует видео с таймлайном в режиме воспроизведения: без seek на каждом кадре.
+ * Вызывается не чаще раза за кадр (по токену), даже если видео используют несколько ячеек.
+ */
+function syncPlayingVideo(
+  entry: VideoEntry,
+  video: HTMLVideoElement,
+  target: number,
+  duration: number,
+  token: number,
+): void {
+  if (entry.lastSyncToken === token) return;
+  entry.lastSyncToken = token;
+
+  // Во время воспроизведения фоновые preview-seek не нужны — отменяем отложенные.
+  entry.previewTarget = null;
+  if (entry.previewDeferTimer !== null) {
+    clearTimeout(entry.previewDeferTimer);
+    entry.previewDeferTimer = null;
+  }
+
+  try {
+    video.muted = true;
+    video.playsInline = true;
+    if (video.loop !== true) video.loop = true;
+    if (video.preload !== 'auto') video.preload = 'auto';
+  } catch {
+    /* noop */
+  }
+
+  if (video.readyState >= 1) {
+    // В некоторых моках/движках paused отсутствует — считаем видео остановленным.
+    const paused = video.paused !== false;
+    if (paused) {
+      // Видео ещё не играет: ставим позицию (метаданные уже есть) и запускаем.
+      if (Number.isFinite(target) && Math.abs(video.currentTime - target) > 0.05) {
+        try {
+          video.currentTime = target;
+        } catch {
+          /* noop */
+        }
+      }
+      startPlayback(video);
+    } else if (playbackDrift(video.currentTime, target, duration) > PLAYBACK_DRIFT_TOLERANCE) {
+      // Уже играет, но заметно расходится с таймлайном — подтягиваем позицию.
+      try {
+        video.currentTime = target;
+      } catch {
+        /* noop */
+      }
+      if (video.paused) startPlayback(video);
+    }
+  } else {
+    // Метаданных ещё нет: просим воспроизведение — движок стартует, как только появятся данные.
+    startPlayback(video);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Получение кадра видео
+// ---------------------------------------------------------------------------
+
 interface FrameSource {
   source: CanvasImageSource;
   width: number;
   height: number;
 }
 
+interface AcquireVideoParams {
+  mode: RenderMode;
+  /** Подсказка длительности (Live Photo: asset.live.duration важнее длительности клипа). */
+  durationHint?: number;
+  /** Запасные размеры кадра из ассета, если videoWidth/videoHeight ещё 0. */
+  fallbackWidth: number;
+  fallbackHeight: number;
+  /** Уникальный токен кадра playback-режима. */
+  playbackToken: number;
+}
+
+/** Длительность для расчёта времени: подсказка Live → метаданные видео → сырое video.duration. */
+function effectiveVideoDuration(entry: VideoEntry, durationHint: number | undefined): number {
+  if (isFiniteNumber(durationHint) && durationHint > 0) return durationHint;
+  if (entry.duration > 0) return entry.duration;
+  const d = entry.video.duration;
+  return isFiniteNumber(d) && d > 0 ? d : 0;
+}
+
+/** Время внутри клипа: ((time % duration) + duration) % duration. */
+function videoTargetAt(time: number, duration: number): number {
+  if (!(duration > 0)) return 0;
+  const t = isFiniteNumber(time) ? time : 0;
+  return ((t % duration) + duration) % duration;
+}
+
+/** Размеры кадра видео: videoWidth/videoHeight, а если они ещё 0 — из ассета. */
+function videoSourceDims(
+  video: HTMLVideoElement,
+  fallbackWidth: number,
+  fallbackHeight: number,
+): { width: number; height: number } | null {
+  const width = video.videoWidth > 0 ? video.videoWidth : fallbackWidth;
+  const height = video.videoHeight > 0 ? video.videoHeight : fallbackHeight;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { width, height };
+}
+
+function snapshotSource(entry: VideoEntry): FrameSource | null {
+  if (entry.hasSnapshot && entry.snapshot && entry.snapshot.width > 0 && entry.snapshot.height > 0) {
+    return { source: entry.snapshot, width: entry.snapshot.width, height: entry.snapshot.height };
+  }
+  return null;
+}
+
 /**
  * Возвращает источник кадра видео на времени `time` либо null, если кадр недоступен.
- *  - export: ждёт метаданные и точный seek (до 2500 мс);
+ *  - export: пауза + ожидание метаданных + точный seek (до 2500 мс);
  *  - preview: не блокирует отрисовку — рисует готовый кадр (или его последний снимок во время
- *    seek) и фоново догоняет нужную позицию.
+ *    seek) и фоново догоняет нужную позицию;
+ *  - playing: не ждёт ничего — запускает/подтягивает воспроизведение и рисует текущий кадр
+ *    (или снимок/плейсхолдер, если кадр ещё не готов).
  */
 async function acquireVideoFrame(
   entry: VideoEntry,
   time: number,
-  preview: boolean,
+  params: AcquireVideoParams,
 ): Promise<FrameSource | null> {
+  const { mode, durationHint, fallbackWidth, fallbackHeight, playbackToken } = params;
   const video = entry.video;
-  // Время берём по модулю длительности (метаданные могут прийти только после await).
-  const computeTarget = (): number => {
-    const rawDuration = isFiniteNumber(video.duration) && video.duration > 0 ? video.duration : 0;
-    const duration = entry.duration > 0 ? entry.duration : rawDuration;
-    return duration > 0 ? ((time % duration) + duration) % duration : 0;
-  };
 
-  if (preview) {
-    const target = computeTarget();
+  if (mode === 'playing') {
+    if (entry.settled && !entry.ok) return null;
+    const duration = effectiveVideoDuration(entry, durationHint);
+    const target = videoTargetAt(time, duration);
+    syncPlayingVideo(entry, video, target, duration, playbackToken);
     if (video.readyState >= 2) {
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      if (!(vw > 0) || !(vh > 0)) return null;
+      const dims = videoSourceDims(video, fallbackWidth, fallbackHeight);
+      if (dims) return { source: video, width: dims.width, height: dims.height };
+    }
+    return snapshotSource(entry);
+  }
+
+  if (mode === 'preview') {
+    const duration = effectiveVideoDuration(entry, durationHint);
+    const target = videoTargetAt(time, duration);
+    if (video.readyState >= 2) {
+      const dims = videoSourceDims(video, fallbackWidth, fallbackHeight);
+      if (!dims) return null;
       if (Math.abs(video.currentTime - target) > PREVIEW_SEEK_EPSILON) {
         // Снимок делаем до запуска seek: currentTime ещё не менялся, кадр гарантированно доступен.
         captureVideoSnapshot(entry, video);
@@ -544,28 +774,47 @@ async function acquireVideoFrame(
         // Кадр уже актуален — отменяем отложенный/лишний превью-поиск.
         entry.previewTarget = null;
       }
-      return { source: video, width: vw, height: vh };
+      return { source: video, width: dims.width, height: dims.height };
     }
     if (entry.settled && !entry.ok) return null;
     if (video.readyState >= 1) requestPreviewSeek(entry, target, false);
-    if (entry.hasSnapshot && entry.snapshot && entry.snapshot.width > 0 && entry.snapshot.height > 0) {
-      return { source: entry.snapshot, width: entry.snapshot.width, height: entry.snapshot.height };
-    }
-    return null;
+    return snapshotSource(entry);
   }
 
+  // Экспорт: всегда пауза, затем точный seek с ожиданием кадра.
+  prepareVideoForExactFrame(entry);
   const ready = await entry.promise;
   if (!ready) return null;
-  const target = computeTarget();
+  const duration = effectiveVideoDuration(entry, durationHint);
+  const target = videoTargetAt(time, duration);
   const ok = await enqueueExportSeek(entry, target, VIDEO_SEEK_TIMEOUT_MS);
   if (!ok) return null;
-  if (video.readyState < 2 || !(video.videoWidth > 0) || !(video.videoHeight > 0)) return null;
-  return { source: video, width: video.videoWidth, height: video.videoHeight };
+  if (video.readyState < 2) return null;
+  const dims = videoSourceDims(video, fallbackWidth, fallbackHeight);
+  if (!dims) return null;
+  return { source: video, width: dims.width, height: dims.height };
 }
 
 // ---------------------------------------------------------------------------
 // Формы и отрисовка
 // ---------------------------------------------------------------------------
+
+/** Кэш Path2D по строке `d`: SVG-формы переиспользуют пути между кадрами. */
+const path2dCache = new Map<string, Path2D | null>();
+const PATH2D_CACHE_LIMIT = 256;
+
+function getSvgPath(d: string): Path2D | null {
+  if (path2dCache.has(d)) return path2dCache.get(d) ?? null;
+  let path: Path2D | null = null;
+  try {
+    path = new Path2D(d);
+  } catch {
+    path = null;
+  }
+  if (path2dCache.size >= PATH2D_CACHE_LIMIT) path2dCache.clear();
+  path2dCache.set(d, path);
+  return path;
+}
 
 function roundedRectPath(
   ctx: CanvasRenderingContext2D,
@@ -610,12 +859,8 @@ function clipWithSvgPath(
 ): boolean {
   const [vx, vy, vw, vh] = viewBox;
   if (!(vw > 0) || !(vh > 0) || !(w > 0) || !(h > 0)) return false;
-  let path: Path2D;
-  try {
-    path = new Path2D(d);
-  } catch {
-    return false;
-  }
+  const path = getSvgPath(d);
+  if (!path) return false;
   const prev = ctx.getTransform();
   try {
     ctx.translate(x, y);
@@ -652,6 +897,7 @@ function clipShape(
   }
   const kind = shape?.kind ?? 'rect';
 
+  // Примитивы, которые рисуются геометрией Canvas (без SVG-пути).
   switch (kind) {
     case 'rect':
       clipRect(ctx, x, y, w, h);
@@ -679,18 +925,6 @@ function clipShape(
       ctx.clip();
       return;
 
-    case 'arch':
-    case 'heart':
-    case 'star':
-    case 'blob': {
-      const def = builtinShapes[kind];
-      if (def && typeof def.d === 'string' && def.d.trim() && isValidViewBox(def.viewBox)) {
-        if (clipWithSvgPath(ctx, def.d, def.viewBox, x, y, w, h)) return;
-      }
-      clipRect(ctx, x, y, w, h);
-      return;
-    }
-
     case 'custom': {
       const d = typeof shape?.path === 'string' ? shape.path : '';
       if (d.trim()) {
@@ -702,9 +936,17 @@ function clipShape(
     }
 
     default:
-      clipRect(ctx, x, y, w, h);
-      return;
+      break;
   }
+
+  // Любая SVG-форма из BUILTIN_SHAPE_PATHS (arch, heart, star, blob, diamond, hexagon,
+  // triangle, leaf, flower, ...): список kind'ов не хардкодим — новые формы подхватываются
+  // из карты домена автоматически.
+  const def = builtinShapes[kind];
+  if (def && typeof def.d === 'string' && def.d.trim() && isValidViewBox(def.viewBox)) {
+    if (clipWithSvgPath(ctx, def.d, def.viewBox, x, y, w, h)) return;
+  }
+  clipRect(ctx, x, y, w, h);
 }
 
 /** Нейтральный тёмный плейсхолдер для ячейки без доступного медиа. */
@@ -754,8 +996,91 @@ function drawPlaceholder(
 }
 
 /**
- * Рисует медиа в ячейку: cover-вписывание + zoom + ограниченный сдвиг кропа,
- * всё внутри клипа по форме ячейки. Возвращает false, если drawImage не удался.
+ * Нормализует угол поворота ячейки (градусы по часовой стрелке) к [0, 360).
+ * 0 — поворот не применяется вовсе (кратные 360° не дают лишних трансформаций).
+ */
+function normalizeCellRotation(rotation: unknown): number {
+  if (!isFiniteNumber(rotation) || rotation === 0) return 0;
+  const normalized = ((rotation % 360) + 360) % 360;
+  return normalized === 0 ? 0 : normalized;
+}
+
+/**
+ * Поворачивает контекст вокруг центра не повёрнутого bbox ячейки (cellX/cellY/cellW/cellH —
+ * пиксельные координаты холста коллажа) на `deg` градусов по часовой стрелке.
+ * Вызывать внутри ctx.save(); после этого ячейка рисуется в локальных координатах (0, 0, w, h):
+ * локальная точка (0,0) — верхний левый угол ячейки до поворота, (w/2, h/2) — её центр.
+ */
+function applyCellRotation(
+  ctx: CanvasRenderingContext2D,
+  deg: number,
+  cellX: number,
+  cellY: number,
+  cellW: number,
+  cellH: number,
+): void {
+  ctx.translate(cellX + cellW / 2, cellY + cellH / 2);
+  ctx.rotate((deg * Math.PI) / 180);
+  ctx.translate(-cellW / 2, -cellH / 2);
+}
+
+/**
+ * Геометрия вписывания медиа в ячейку (cover / contain / stretch + zoom и смещение кропа).
+ * zoom может быть < 1: картинка становится меньше ячейки, вокруг остаётся «воздух»;
+ * смещение ограничено так, чтобы картинка не выходила за ячейку (или не отрывалась от неё,
+ * если она больше ячейки).
+ */
+function computeMediaRect(
+  srcW: number,
+  srcH: number,
+  cell: SceneCell,
+  cellX: number,
+  cellY: number,
+  cellW: number,
+  cellH: number,
+): { dx: number; dy: number; drawW: number; drawH: number } {
+  const crop = cell.crop as unknown as
+    | { zoom?: number; offsetX?: number; offsetY?: number; mode?: unknown }
+    | undefined;
+  const mode = readFillMode(crop);
+  const rawZoom = crop && isFiniteNumber(crop.zoom) ? crop.zoom : 1;
+  const zoom = rawZoom > 0 ? clamp(rawZoom, MIN_ZOOM, MAX_ZOOM) : 1;
+
+  let drawW: number;
+  let drawH: number;
+  if (mode === 'stretch') {
+    // Непропорциональное растяжение: заполняем ячейку (с учётом зума).
+    drawW = cellW * zoom;
+    drawH = cellH * zoom;
+  } else {
+    const baseScale =
+      mode === 'contain'
+        ? Math.min(cellW / srcW, cellH / srcH)
+        : Math.max(cellW / srcW, cellH / srcH);
+    const scale = baseScale * zoom;
+    drawW = srcW * scale;
+    drawH = srcH * scale;
+  }
+
+  // Допустимый сдвиг центра в долях ячейки: |cell - draw| / 2.
+  //  - draw >= cell (cover/zoom>1): не даём открыть пустоту у края ячейки;
+  //  - draw < cell (contain / zoom<1 / stretch zoom<1): картинка остаётся внутри ячейки.
+  const maxShiftX = Math.abs(cellW - drawW) / 2;
+  const maxShiftY = Math.abs(cellH - drawH) / 2;
+  const maxOffX = maxShiftX / cellW;
+  const maxOffY = maxShiftY / cellH;
+  const offX = clamp(crop && isFiniteNumber(crop.offsetX) ? crop.offsetX : 0, -maxOffX, maxOffX);
+  const offY = clamp(crop && isFiniteNumber(crop.offsetY) ? crop.offsetY : 0, -maxOffY, maxOffY);
+
+  const centerX = cellX + cellW / 2 + offX * cellW;
+  const centerY = cellY + cellH / 2 + offY * cellH;
+  return { dx: centerX - drawW / 2, dy: centerY - drawH / 2, drawW, drawH };
+}
+
+/**
+ * Рисует медиа в ячейку: вписывание по режиму crop.mode (cover/contain/stretch) + zoom
+ * (включая < 1) + ограниченный сдвиг кропа, всё внутри клипа по форме ячейки.
+ * Возвращает false, если drawImage не удался.
  */
 function drawMedia(
   ctx: CanvasRenderingContext2D,
@@ -771,24 +1096,7 @@ function drawMedia(
 ): boolean {
   if (!(srcW > 0) || !(srcH > 0) || !(cellW > 0) || !(cellH > 0)) return false;
 
-  const crop = cell.crop;
-  const zoom = Math.max(1, crop && isFiniteNumber(crop.zoom) ? crop.zoom : 1);
-
-  const baseScale = Math.max(cellW / srcW, cellH / srcH);
-  const scale = baseScale * zoom;
-  const drawW = srcW * scale;
-  const drawH = srcH * scale;
-
-  // Сдвиг центра изображения в долях ячейки, ограничен так, чтобы медиа всегда покрывало ячейку.
-  const maxOffX = Math.max(0, (drawW - cellW) / 2) / cellW;
-  const maxOffY = Math.max(0, (drawH - cellH) / 2) / cellH;
-  const offX = clamp(crop && isFiniteNumber(crop.offsetX) ? crop.offsetX : 0, -maxOffX, maxOffX);
-  const offY = clamp(crop && isFiniteNumber(crop.offsetY) ? crop.offsetY : 0, -maxOffY, maxOffY);
-
-  const centerX = cellX + cellW / 2 + offX * cellW;
-  const centerY = cellY + cellH / 2 + offY * cellH;
-  const dx = centerX - drawW / 2;
-  const dy = centerY - drawH / 2;
+  const { dx, dy, drawW, drawH } = computeMediaRect(srcW, srcH, cell, cellX, cellY, cellW, cellH);
 
   ctx.save();
   try {
@@ -831,7 +1139,11 @@ export async function renderScene(
   height: number,
   opts: RenderOptions = {},
 ): Promise<void> {
-  const preview = opts.preview === true;
+  const mode: RenderMode =
+    opts.playing === true ? 'playing' : opts.preview === true ? 'preview' : 'export';
+  const playbackToken = mode === 'playing' ? ++playbackTokenSeq : 0;
+  const sceneTime = isFiniteNumber(scene.time) ? scene.time : 0;
+
   const W = Math.max(0, isFiniteNumber(width) ? width : 0);
   const H = Math.max(0, isFiniteNumber(height) ? height : 0);
 
@@ -878,10 +1190,18 @@ export async function renderScene(
       if (asset && asset.id && typeof asset.url === 'string' && asset.url) {
         mediaById.set(asset.id, asset);
         activeUrls.add(asset.url);
+        // Live Photo: движущаяся часть живёт по своему URL и тоже должна оставаться в кэше.
+        const live = asset.live;
+        if (live && typeof live.videoUrl === 'string' && live.videoUrl) {
+          activeUrls.add(live.videoUrl);
+        }
       }
     }
     // Освобождаем ресурсы медиа, удалённых из проекта.
     pruneMediaCache(activeUrls);
+    // Вне playback (паузное превью и экспорт) все кэшированные видео должны стоять:
+    // после остановки playback они не продолжают играть в фоне (в т.ч. live-часть при t=0).
+    if (mode !== 'playing') pauseAllCachedVideos();
 
     interface DrawItem {
       cell: SceneCell;
@@ -891,6 +1211,10 @@ export async function renderScene(
       cellW: number;
       cellH: number;
       entry: MediaEntry;
+      /** Live Photo: asset.live.duration (приоритетнее длительности клипа). */
+      durationHint: number | undefined;
+      assetWidth: number;
+      assetHeight: number;
     }
 
     const items: DrawItem[] = [];
@@ -908,66 +1232,120 @@ export async function renderScene(
       const cellH = cell.h * canvasH;
       if (!(cellW > 0) || !(cellH > 0)) continue;
 
-      const entry: MediaEntry =
-        asset.kind === 'video' ? getVideoEntry(asset.url) : getImageEntry(asset.url);
+      // Live Photo (kind === 'image' + asset.live): в движении (time > 0.001) рисуем
+      // движущуюся часть как видео, в самом начале — статичный кадр.
+      const live = asset.kind === 'image' ? asset.live : undefined;
+      const isLiveMotion =
+        !!live &&
+        typeof live.videoUrl === 'string' &&
+        live.videoUrl.length > 0 &&
+        sceneTime > LIVE_STILL_EPSILON;
 
-      items.push({ cell, opacity, cellX, cellY, cellW, cellH, entry });
+      let entry: MediaEntry;
+      let durationHint: number | undefined;
+      if (asset.kind === 'video') {
+        entry = getVideoEntry(asset.url);
+      } else if (isLiveMotion && live) {
+        entry = getVideoEntry(live.videoUrl);
+        durationHint = isFiniteNumber(live.duration) && live.duration > 0 ? live.duration : undefined;
+      } else {
+        entry = getImageEntry(asset.url);
+      }
+
+      const assetWidth = isFiniteNumber(asset.width) && asset.width > 0 ? asset.width : 0;
+      const assetHeight = isFiniteNumber(asset.height) && asset.height > 0 ? asset.height : 0;
+
+      items.push({
+        cell,
+        opacity,
+        cellX,
+        cellY,
+        cellW,
+        cellH,
+        entry,
+        durationHint,
+        assetWidth,
+        assetHeight,
+      });
     }
 
     // Холст коллажа может не совпадать с кадром (поля) — ячейки не должны вылезать за его пределы.
     const needsCanvasClip =
       canvasX > 0.01 || canvasY > 0.01 || canvasW < W - 0.01 || canvasH < H - 0.01;
 
-    for (const item of items) {
-      const { cell, opacity, cellX, cellY, cellW, cellH, entry } = item;
+    try {
+      for (const item of items) {
+        const { cell, opacity, cellX, cellY, cellW, cellH, entry, durationHint, assetWidth, assetHeight } =
+          item;
 
-      let source: CanvasImageSource | null = null;
-      let srcW = 0;
-      let srcH = 0;
+        let source: CanvasImageSource | null = null;
+        let srcW = 0;
+        let srcH = 0;
 
-      if (entry.kind === 'image') {
-        if (await waitImageReady(entry)) {
-          source = entry.img;
-          srcW = entry.img.naturalWidth;
-          srcH = entry.img.naturalHeight;
-        }
-      } else {
-        const frame = await acquireVideoFrame(entry, isFiniteNumber(scene.time) ? scene.time : 0, preview);
-        if (frame) {
-          source = frame.source;
-          srcW = frame.width;
-          srcH = frame.height;
-        }
-      }
-
-      let drawn = false;
-      if (source) {
-        ctx.save();
-        try {
-          if (needsCanvasClip) {
-            ctx.beginPath();
-            ctx.rect(canvasX, canvasY, canvasW, canvasH);
-            ctx.clip();
+        if (entry.kind === 'image') {
+          if (await waitImageReady(entry)) {
+            source = entry.img;
+            srcW = entry.img.naturalWidth;
+            srcH = entry.img.naturalHeight;
           }
-          drawn = drawMedia(ctx, source, srcW, srcH, cell, opacity, cellX, cellY, cellW, cellH);
-        } finally {
-          ctx.restore();
-        }
-      }
-
-      if (!drawn) {
-        ctx.save();
-        try {
-          if (needsCanvasClip) {
-            ctx.beginPath();
-            ctx.rect(canvasX, canvasY, canvasW, canvasH);
-            ctx.clip();
+        } else {
+          const frame = await acquireVideoFrame(entry, sceneTime, {
+            mode,
+            durationHint,
+            fallbackWidth: assetWidth,
+            fallbackHeight: assetHeight,
+            playbackToken,
+          });
+          if (frame) {
+            source = frame.source;
+            srcW = frame.width;
+            srcH = frame.height;
           }
-          drawPlaceholder(ctx, cell.shape, opacity, cellX, cellY, cellW, cellH);
-        } finally {
-          ctx.restore();
+        }
+
+        // Поворот ячейки (градусы по часовой стрелке) вокруг центра её не повёрнутого bbox.
+        // Клип холста коллажа применяется до поворота (в экранных координатах), затем контекст
+        // поворачивается, и медиа/клип формы/плейсхолдер рисуются в локальных координатах (0,0,w,h).
+        // Позиция и размеры ячейки при этом не меняются — только отрисовка.
+        const rotation = normalizeCellRotation(cell.rotation);
+        const rotated = rotation !== 0;
+        const drawX = rotated ? 0 : cellX;
+        const drawY = rotated ? 0 : cellY;
+
+        let drawn = false;
+        if (source) {
+          ctx.save();
+          try {
+            if (needsCanvasClip) {
+              ctx.beginPath();
+              ctx.rect(canvasX, canvasY, canvasW, canvasH);
+              ctx.clip();
+            }
+            if (rotated) applyCellRotation(ctx, rotation, cellX, cellY, cellW, cellH);
+            drawn = drawMedia(ctx, source, srcW, srcH, cell, opacity, drawX, drawY, cellW, cellH);
+          } finally {
+            ctx.restore();
+          }
+        }
+
+        if (!drawn) {
+          ctx.save();
+          try {
+            if (needsCanvasClip) {
+              ctx.beginPath();
+              ctx.rect(canvasX, canvasY, canvasW, canvasH);
+              ctx.clip();
+            }
+            if (rotated) applyCellRotation(ctx, rotation, cellX, cellY, cellW, cellH);
+            drawPlaceholder(ctx, cell.shape, opacity, drawX, drawY, cellW, cellH);
+          } finally {
+            ctx.restore();
+          }
         }
       }
+    } finally {
+      // В playback-режиме видео, не участвующие в кадре (скрытые/удалённые ячейки), не должны играть.
+      if (mode === 'playing') pauseUnusedPlayingVideos(playbackToken);
     }
   } finally {
     ctx.restore();

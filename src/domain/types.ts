@@ -9,6 +9,15 @@ export type ID = string;
 
 export type MediaKind = 'image' | 'video';
 
+export interface LiveInfo {
+  /** Runtime object URL of the motion clip (video). Not persisted in project file. */
+  videoUrl: string;
+  /** Motion clip duration in seconds. */
+  duration?: number;
+  /** Where the Live Photo came from. */
+  source: 'ios' | 'android';
+}
+
 export interface MediaAsset {
   id: ID;
   name: string;
@@ -19,14 +28,24 @@ export interface MediaAsset {
   height: number;
   /** Seconds, videos only. */
   duration?: number;
+  /**
+   * Present for Live Photos / Motion Photos.
+   * `kind` stays 'image' and `url` points to the still frame; the motion clip lives here.
+   * In Motion (scene time > 0) the renderer draws the motion clip instead of the still.
+   */
+  live?: LiveInfo;
 }
 
+export type FillMode = 'cover' | 'contain' | 'stretch';
+
 export interface CropState {
-  /** >= 1. 1 means "cover" with no extra zoom. */
+  /** Zoom factor (1 = base size). Values below 1 zoom out; must be > 0. */
   zoom: number;
   /** Shift of the image center, normalized by cell width/height. */
   offsetX: number;
   offsetY: number;
+  /** How the media fills the cell shape. Missing on legacy data → treated as 'cover'. */
+  mode?: FillMode;
 }
 
 export type ShapeKind =
@@ -38,6 +57,11 @@ export type ShapeKind =
   | 'heart'
   | 'star'
   | 'blob'
+  | 'diamond'
+  | 'hexagon'
+  | 'triangle'
+  | 'leaf'
+  | 'flower'
   | 'custom';
 
 export interface ShapeSpec {
@@ -64,6 +88,8 @@ export interface CellLayout {
   shape: ShapeSpec;
   /** 0..1 */
   opacity: number;
+  /** Clockwise rotation in degrees around the cell centre. Missing → 0. */
+  rotation?: number;
 }
 
 export interface LayoutKey {
@@ -106,7 +132,11 @@ export type PresetId =
   | 'stairs'
   | 'cinema'
   | 'strip'
-  | 'organic';
+  | 'organic'
+  | 'columns'
+  | 'tiles'
+  | 'fan'
+  | 'spotlight';
 
 export interface Project {
   id: ID;
@@ -124,6 +154,8 @@ export interface Project {
   presetId: PresetId;
   /** True after the user manually moves/resizes a cell; affects count changes. */
   layoutManual: boolean;
+  /** Optional link to a user-defined custom preset. Not interpreted by the domain logic. */
+  activeCustomPresetId?: string | null;
 }
 
 /** Fully evaluated frame ready for the renderer. */
@@ -135,6 +167,8 @@ export interface SceneCell {
   h: number;
   shape: ShapeSpec;
   opacity: number;
+  /** Clockwise rotation in degrees around the cell centre. Missing → 0. */
+  rotation?: number;
   mediaId: ID | null;
   crop: CropState;
 }

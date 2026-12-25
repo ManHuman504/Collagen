@@ -1,18 +1,43 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
+  ExternalLink,
+  Heart,
   Info,
+  Keyboard,
   Languages,
   Monitor,
   Moon,
   Palette,
+  RotateCcw,
   Settings2,
+  ShieldCheck,
+  Sparkles,
   Sun,
   X,
 } from 'lucide-react';
 import type { LanguagePref, PrefsSection, ThemePref } from '../state/preferencesStore';
 import { usePreferencesStore } from '../state/preferencesStore';
 import { useEditorStore } from '../state/editorStore';
+import { useAnalyticsStore } from '../state/analyticsStore';
+import { useContentModals } from '../state/contentStore';
 import { useT } from '../i18n';
+import type { TranslationKey } from '../i18n';
+import { APP_VERSION } from '../config';
+import {
+  DEFAULT_KEYBINDINGS,
+  SHORTCUTS,
+  eventToCombo,
+  findConflict,
+  formatBinding,
+  resolveKeybindings,
+} from '../lib/keybindings';
+import type { ShortcutActionId } from '../lib/keybindings';
+import {
+  analyticsTargetLabel,
+  isAnalyticsConfigured,
+  resetAnalyticsIdentity,
+} from '../lib/analytics';
+import { openDonate } from '../lib/support';
 import { LogoMark } from './Logo';
 
 export function PreferencesModal() {
@@ -31,18 +56,63 @@ function PreferencesInner() {
   const setTheme = usePreferencesStore((s) => s.setTheme);
   const openSection = usePreferencesStore((s) => s.openSection);
 
+  const keybindings = usePreferencesStore((s) => s.keybindings);
+  const setKeybinding = usePreferencesStore((s) => s.setKeybinding);
+  const resetKeybinding = usePreferencesStore((s) => s.resetKeybinding);
+  const resetAllKeybindings = usePreferencesStore((s) => s.resetAllKeybindings);
+  const resolvedBindings = resolveKeybindings(keybindings);
+
+  const consent = useAnalyticsStore((s) => s.consent);
+  const installationId = useAnalyticsStore((s) => s.installationId);
+
+  const openReleaseNotes = useContentModals((s) => s.openReleaseNotes);
+  const openPrivacy = useContentModals((s) => s.openPrivacy);
+
+  const [recording, setRecording] = useState<ShortcutActionId | null>(null);
+  const [conflict, setConflict] = useState<{ actionId: ShortcutActionId; message: string } | null>(null);
+
   const close = () => setPreferencesOpen(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPreferencesOpen(false);
+      if (e.key === 'Escape' && !recording) setPreferencesOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [setPreferencesOpen]);
+  }, [setPreferencesOpen, recording]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        setRecording(null);
+        setConflict(null);
+        return;
+      }
+      const combo = eventToCombo(e);
+      if (!combo) return;
+      const conflictId = findConflict(keybindings, recording, combo);
+      if (conflictId) {
+        const def = SHORTCUTS.find((s) => s.id === conflictId);
+        const label = def ? t(def.labelKey as TranslationKey) : conflictId;
+        setConflict({ actionId: recording, message: t('shortcut.conflict', { action: label }) });
+        setRecording(null);
+        return;
+      }
+      setKeybinding(recording, combo);
+      setRecording(null);
+      setConflict(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [recording, keybindings, setKeybinding, t]);
 
   const navItems: { id: PrefsSection; label: string; icon: React.ReactNode }[] = [
     { id: 'general', label: t('prefs.general'), icon: <Settings2 size={16} /> },
+    { id: 'shortcuts', label: t('prefs.shortcuts'), icon: <Keyboard size={16} /> },
+    { id: 'analytics', label: t('prefs.analytics'), icon: <ShieldCheck size={16} /> },
     { id: 'about', label: t('prefs.about'), icon: <Info size={16} /> },
   ];
 
@@ -58,6 +128,23 @@ function PreferencesInner() {
     { value: 'light', label: t('prefs.theme.light'), icon: <Sun size={15} /> },
   ];
 
+  const anyCustom = SHORTCUTS.some((s) => resolvedBindings[s.id] !== DEFAULT_KEYBINDINGS[s.id]);
+  const configured = isAnalyticsConfigured();
+  const host = analyticsTargetLabel();
+
+  const changeConsent = (next: 'granted' | 'denied') => {
+    if (consent === next) return;
+    useAnalyticsStore.getState().setConsent(next);
+    useEditorStore
+      .getState()
+      .showToast(t(next === 'granted' ? 'prefs.analyticsEnabledToast' : 'prefs.analyticsDisabledToast'), 'success');
+  };
+
+  const onResetId = () => {
+    resetAnalyticsIdentity();
+    useEditorStore.getState().showToast(t('prefs.analyticsResetDone'), 'success');
+  };
+
   return (
     <div
       className="modal-backdrop"
@@ -68,12 +155,7 @@ function PreferencesInner() {
       <div className="prefs-modal" role="dialog" aria-modal="true" aria-label={t('prefs.title')}>
         <header className="prefs-head">
           <h2>{t('prefs.title')}</h2>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={t('action.close')}
-            onClick={close}
-          >
+          <button type="button" className="icon-btn" aria-label={t('action.close')} onClick={close}>
             <X size={18} />
           </button>
         </header>
@@ -85,16 +167,26 @@ function PreferencesInner() {
                 key={item.id}
                 type="button"
                 className={section === item.id ? 'is-active' : ''}
-                onClick={() => openSection(item.id)}
+                onClick={() => {
+                  openSection(item.id);
+                  setRecording(null);
+                  setConflict(null);
+                }}
               >
                 {item.icon}
                 <span>{item.label}</span>
               </button>
             ))}
+            <div className="prefs-nav-spacer" />
+            <button type="button" className="prefs-support-btn" onClick={openDonate}>
+              <Heart size={15} />
+              <span>{t('prefs.support')}</span>
+              <ExternalLink size={12} />
+            </button>
           </nav>
 
           <div className="prefs-content">
-            {section === 'general' ? (
+            {section === 'general' && (
               <>
                 <div className="prefs-intro">
                   <h3>{t('prefs.general')}</h3>
@@ -149,7 +241,169 @@ function PreferencesInner() {
                   </div>
                 </div>
               </>
-            ) : (
+            )}
+
+            {section === 'shortcuts' && (
+              <>
+                <div className="prefs-intro prefs-intro-row">
+                  <h3>{t('prefs.shortcuts')}</h3>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    disabled={!anyCustom}
+                    onClick={() => {
+                      resetAllKeybindings();
+                      setConflict(null);
+                      setRecording(null);
+                    }}
+                  >
+                    <RotateCcw size={12} />
+                    {t('prefs.shortcutsResetAll')}
+                  </button>
+                </div>
+                <p className="prefs-lead">{t('prefs.shortcutsHint')}</p>
+                {conflict && <div className="shortcut-conflict">{conflict.message}</div>}
+                <div className="prefs-card shortcuts-card">
+                  {SHORTCUTS.map((def, idx) => {
+                    const current = resolvedBindings[def.id];
+                    const modified = current !== def.defaultBinding;
+                    const isRecording = recording === def.id;
+                    return (
+                      <div key={def.id}>
+                        {idx > 0 && <div className="prefs-divider" />}
+                        <div className="shortcut-row">
+                          <div className="shortcut-text">
+                            <div className="shortcut-name">{t(def.labelKey as TranslationKey)}</div>
+                            <div className="shortcut-hint">{t(def.hintKey as TranslationKey)}</div>
+                          </div>
+                          <div className="shortcut-controls">
+                            <button
+                              type="button"
+                              className={`binding-btn${isRecording ? ' is-recording' : ''}`}
+                              onClick={() => {
+                                setConflict(null);
+                                setRecording(isRecording ? null : def.id);
+                              }}
+                              title={t('prefs.shortcutsHint')}
+                            >
+                              {isRecording ? (
+                                <span className="binding-recording">{t('shortcut.press')}</span>
+                              ) : (
+                                <kbd>{formatBinding(current)}</kbd>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn icon-btn-small"
+                              title={t('shortcut.reset')}
+                              aria-label={t('shortcut.reset')}
+                              disabled={!modified}
+                              onClick={() => {
+                                resetKeybinding(def.id);
+                                setConflict(null);
+                                setRecording(null);
+                              }}
+                            >
+                              <RotateCcw size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <p className="prefs-footnote">{t('prefs.shortcutsFootnote')}</p>
+              </>
+            )}
+
+            {section === 'analytics' && (
+              <>
+                <div className="prefs-intro">
+                  <h3>{t('prefs.analytics')}</h3>
+                </div>
+                <div className="prefs-card analytics-card">
+                  <div className="analytics-status-row">
+                    <div className="analytics-status-text">
+                      <div className="prefs-row-title">
+                        <ShieldCheck size={16} />
+                        <span>{t('prefs.analyticsTitle')}</span>
+                      </div>
+                      <p>
+                        <span
+                          className={`analytics-dot${
+                            consent === 'granted' ? ' is-on' : consent === 'denied' ? ' is-off' : ''
+                          }`}
+                        />
+                        {consent === 'granted'
+                          ? t('prefs.analyticsStatusOn')
+                          : consent === 'denied'
+                            ? t('prefs.analyticsStatusOff')
+                            : t('prefs.analyticsStatusUnknown')}
+                      </p>
+                    </div>
+                    <div className="analytics-toggle">
+                      <button
+                        type="button"
+                        className={`btn-soft btn-small${consent === 'granted' ? ' is-active' : ''}`}
+                        onClick={() => changeConsent('granted')}
+                      >
+                        {t('prefs.analyticsEnable')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn-soft btn-small${consent === 'denied' ? ' is-active' : ''}`}
+                        onClick={() => changeConsent('denied')}
+                      >
+                        {t('prefs.analyticsDisable')}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="prefs-divider" />
+
+                  <div className="analytics-block">
+                    <div className="analytics-block-title">{t('prefs.analyticsWhat')}</div>
+                    <ul className="analytics-list">
+                      <li className="is-yes">{t('welcome.analyticsYes')}</li>
+                      <li className="is-yes">{t('welcome.analyticsYes2')}</li>
+                      <li className="is-no">{t('welcome.analyticsNo')}</li>
+                    </ul>
+                    <p className="analytics-note">{t('prefs.analyticsNotCollected')}</p>
+                    <p className="analytics-note">
+                      {configured ? t('prefs.analyticsEndpoint', { host }) : t('prefs.analyticsEndpointOff')}
+                    </p>
+                    <p className="analytics-note">{t('prefs.analyticsNote')}</p>
+                  </div>
+
+                  <div className="prefs-divider" />
+
+                  <div className="analytics-id-row">
+                    <div className="analytics-id-text">
+                      <div className="analytics-block-title">{t('prefs.analyticsInstallId')}</div>
+                      <code title={installationId}>
+                        {installationId.replace(/^inst_/, '').slice(0, 8)}…{installationId.slice(-4)}
+                      </code>
+                    </div>
+                    <button type="button" className="btn-soft btn-small" onClick={onResetId}>
+                      <RotateCcw size={13} />
+                      {t('prefs.analyticsResetId')}
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="prefs-privacy-link"
+                  onClick={() => {
+                    openPrivacy();
+                  }}
+                >
+                  <ShieldCheck size={14} />
+                  {t('prefs.analyticsPrivacy')}
+                </button>
+              </>
+            )}
+
+            {section === 'about' && (
               <div className="prefs-about">
                 <div className="about-brand">
                   <LogoMark size={58} />
@@ -160,8 +414,27 @@ function PreferencesInner() {
                 </div>
                 <p className="about-text">{t('prefs.aboutText')}</p>
                 <div className="about-meta">
-                  <span className="about-chip">{t('prefs.version')}</span>
+                  <span className="about-chip">{t('prefs.versionValue', { version: APP_VERSION })}</span>
                   <span className="about-tech">{t('prefs.tech')}</span>
+                </div>
+                <div className="about-links">
+                  <button type="button" className="btn-soft about-link" onClick={openReleaseNotes}>
+                    <Sparkles size={15} />
+                    <span>{t('menu.whatsNew')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-soft about-link"
+                    onClick={openDonate}
+                  >
+                    <Heart size={15} />
+                    <span>{t('menu.support')}</span>
+                    <ExternalLink size={12} />
+                  </button>
+                  <button type="button" className="btn-soft about-link" onClick={openPrivacy}>
+                    <ShieldCheck size={15} />
+                    <span>{t('menu.privacy')}</span>
+                  </button>
                 </div>
               </div>
             )}

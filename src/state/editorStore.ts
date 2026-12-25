@@ -24,8 +24,12 @@ import {
   generateLayout,
   removeCellFromLayout,
 } from '../domain';
-import { probeMediaFile } from '../lib/media';
-import { saveMediaBlob } from './persistence';
+import { prepareMediaFiles } from '../lib/media';
+import { saveMediaBlob, saveMotionBlob } from './persistence';
+import { useAnalyticsStore } from './analyticsStore';
+import { trackEvent, trackEventOnce } from '../lib/analytics';
+import type { CustomPreset } from './customPresetsStore';
+import { useCustomPresetsStore } from './customPresetsStore';
 import {
   KEY_EPS,
   MIN_CELL_SIZE,
@@ -126,9 +130,12 @@ interface EditorState {
 
   // Layout
   applyPreset: (presetId: PresetId) => void;
+  applyCustomPreset: (preset: CustomPreset) => void;
+  clearActiveCustomPreset: (presetId?: string) => void;
   resetLayoutToPreset: () => void;
   setCellCount: (count: number) => void;
   updateCellRectLive: (cellId: string, rect: RectPatch) => void;
+  updateCellRotationLive: (cellId: string, rotation: number) => void;
   updateCellShapeLive: (cellId: string, shape: ShapeSpec) => void;
   updateCellShape: (cellId: string, shape: ShapeSpec) => void;
   applyShapeToAll: (shape: ShapeSpec) => void;
@@ -141,6 +148,7 @@ interface EditorState {
 
   // Timeline
   addLayoutKey: () => void;
+  applyMotionTemplate: (kind: 'pushIn' | 'formatShift') => void;
   removeLayoutKey: (keyId: string) => void;
   setLayoutKeyTimeLive: (keyId: string, time: number) => void;
   setLayoutKeyMeta: (keyId: string, patch: Partial<Pick<LayoutKey, 'easing' | 'transition'>>) => void;
@@ -151,6 +159,15 @@ interface EditorState {
 function clampAspect(aspect: number): number {
   if (!Number.isFinite(aspect)) return 1;
   return clamp(aspect, 0.35, 3);
+}
+
+function normalizeRotation(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  let d = deg % 360;
+  if (d > 180) d -= 360;
+  if (d <= -180) d += 360;
+  d = Math.round(d * 10) / 10;
+  return Object.is(d, -0) ? 0 : d;
 }
 
 function sameShape(a: ShapeSpec, b: ShapeSpec): boolean {
@@ -165,7 +182,12 @@ function sameShape(a: ShapeSpec, b: ShapeSpec): boolean {
 function putCrop(project: Project, cellId: string, crop: CropState, mode: Mode, playhead: number): Project {
   const meta = project.cells[cellId];
   if (!meta) return project;
-  const nextCrop: CropState = { zoom: crop.zoom, offsetX: crop.offsetX, offsetY: crop.offsetY };
+  const nextCrop: CropState = {
+    zoom: crop.zoom,
+    offsetX: crop.offsetX,
+    offsetY: crop.offsetY,
+    mode: crop.mode ?? 'cover',
+  };
 
   if (mode === 'still') {
     return {
@@ -288,6 +310,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       if (mode === 'still') {
         set({ mode, playhead: 0, playing: false, cropCellId: null });
       } else {
+        trackEventOnce('motion', 'motion_enabled');
         set({ mode, playing: false, cropCellId: null, playhead: clamp(s.playhead, 0, s.project.duration) });
       }
     },
@@ -366,6 +389,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }
       const meta = s.project.cells[cellId];
       if (!meta?.mediaId) return;
+      trackEventOnce('crop', 'crop_used', {
+        fill: evaluateCrop(s.project, cellId, s.mode === 'motion' ? s.playhead : 0).mode ?? 'cover',
+      });
       set({ cropCellId: cellId, selectedCellIds: [cellId] });
     },
 
@@ -597,21 +623,20 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     // ------------------------------------------------------------- Media
     importMedia: async (files) => {
-      const assets: MediaAsset[] = [];
-      const failed: string[] = [];
-      const pendingBlobs: { id: string; file: File }[] = [];
-      for (const file of files) {
-        try {
-          const asset = await probeMediaFile(file);
-          assets.push(asset);
-          pendingBlobs.push({ id: asset.id, file });
-        } catch {
-          failed.push(file.name);
-        }
-      }
+      const { items, failed } = await prepareMediaFiles(files);
+      const assets = items.map((i) => i.asset);
       if (assets.length > 0) {
         commitWithHistory((p) => ({ ...p, media: [...p.media, ...assets] }));
-        await Promise.allSettled(pendingBlobs.map((b) => saveMediaBlob(b.id, b.file)));
+        await Promise.allSettled(
+          items.flatMap((i) => {
+            const jobs: Promise<boolean>[] = [saveMediaBlob(i.asset.id, i.stillBlob)];
+            if (i.asset.live && i.motionBlob) jobs.push(saveMotionBlob(i.asset.id, i.motionBlob));
+            return jobs;
+          }),
+        );
+        for (const item of items) {
+          if (item.asset.live) trackEvent('live_imported', { source: item.asset.live.source });
+        }
       }
       return { assets, failed };
     },
@@ -648,6 +673,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
     autoLayoutWithMedia: (mediaIds) => {
       const s = get();
       if (mediaIds.length === 0) return;
+      const before = s.project;
+      const countsAsNewProject =
+        before.layoutKeys.every((k) => k.cells.length === 0) && before.media.length === mediaIds.length;
       commitWithHistory((p) => {
         const t = s.mode === 'motion' ? clamp(get().playhead, 0, p.duration) : 0;
         let m = materializeAt(p, t);
@@ -667,6 +695,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
         q = { ...q, layoutManual: false };
         return q;
       });
+      if (countsAsNewProject) {
+        useAnalyticsStore.getState().noteProjectCreated();
+        trackEvent('project_created', { source: 'import' });
+      }
     },
 
     addCellWithMedia: (mediaId, point = null) => {
@@ -752,24 +784,71 @@ export const useEditorStore = create<EditorState>((set, get) => {
     // ------------------------------------------------------------ Layout
     applyPreset: (presetId) => {
       const s = get();
+      const tNow = s.mode === 'motion' ? clamp(s.playhead, 0, s.project.duration) : 0;
+      const keyBefore = findKeyAt(s.project.layoutKeys, tNow, KEY_EPS) ?? s.project.layoutKeys[0];
+      const appliedCount = keyBefore?.cells.length ?? 0;
       commitWithHistory((p) => {
         const t = s.mode === 'motion' ? clamp(get().playhead, 0, p.duration) : 0;
         let m = materializeAt(p, t);
         let q = m.project;
         let key = m.key;
         if (key.cells.length === 0) {
-          return q.presetId === presetId && q.layoutManual === false ? p : { ...q, presetId, layoutManual: false };
+          return q.presetId === presetId && q.layoutManual === false && !q.activeCustomPresetId
+            ? p
+            : { ...q, presetId, layoutManual: false, activeCustomPresetId: null };
         }
         const cells = regenerateCells(presetId, key.cells.length, key.canvasAspect, key.cells);
         q = ensureCellMetas(q, cells);
         q = replaceKey(q, { ...key, cells });
-        q = { ...q, presetId, layoutManual: false };
+        q = { ...q, presetId, layoutManual: false, activeCustomPresetId: null };
         return pruneUnusedCellData(q);
       });
+      if (appliedCount > 0) trackEvent('preset_applied', { preset: presetId, count: appliedCount });
+    },
+
+    applyCustomPreset: (preset) => {
+      const s = get();
+      commitWithHistory((p) => {
+        const t = s.mode === 'motion' ? clamp(get().playhead, 0, p.duration) : 0;
+        const m = materializeAt(p, t);
+        let q = m.project;
+        const key = m.key;
+        const cells: CellLayout[] = preset.cells.map((c, i) => ({
+          ...c,
+          shape: {
+            ...c.shape,
+            ...(c.shape.viewBox ? { viewBox: [...c.shape.viewBox] as [number, number, number, number] } : {}),
+          },
+          cellId: key.cells[i]?.cellId ?? uid('cell'),
+          opacity: 1,
+        }));
+        q = ensureCellMetas(q, cells);
+        q = replaceKey(q, { ...key, cells });
+        q = pruneUnusedCellData(q);
+        return { ...q, layoutManual: true, activeCustomPresetId: preset.id };
+      });
+      trackEvent('preset_applied', { preset: 'custom', count: preset.cells.length });
+    },
+
+    clearActiveCustomPreset: (presetId) => {
+      const s = get();
+      const active = s.project.activeCustomPresetId;
+      if (!active) return;
+      if (presetId && active !== presetId) return;
+      set({ project: { ...s.project, activeCustomPresetId: null } });
     },
 
     resetLayoutToPreset: () => {
-      get().applyPreset(get().project.presetId);
+      const s = get();
+      const activeId = s.project.activeCustomPresetId;
+      if (activeId) {
+        const preset = useCustomPresetsStore.getState().presets.find((p) => p.id === activeId);
+        if (preset) {
+          get().applyCustomPreset(preset);
+          return;
+        }
+      }
+      get().applyPreset(s.project.presetId);
     },
 
     setCellCount: (countRaw) => {
@@ -834,6 +913,23 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ project: { ...q, layoutManual: true } });
     },
 
+    updateCellRotationLive: (cellId, rotation) => {
+      const s = get();
+      const t = s.mode === 'motion' ? clamp(s.playhead, 0, s.project.duration) : 0;
+      const m = materializeAt(s.project, t);
+      const key = m.key;
+      const idx = key.cells.findIndex((c) => c.cellId === cellId);
+      if (idx < 0) return;
+      const old = key.cells[idx];
+      const next = normalizeRotation(rotation);
+      if ((old.rotation ?? 0) === next) return;
+      const cells = [...key.cells];
+      cells[idx] = { ...old, rotation: next === 0 ? undefined : next };
+      const q = replaceKey(m.project, { ...key, cells });
+      set({ project: { ...q, layoutManual: true } });
+      trackEventOnce('rotate', 'feature_used', { feature: 'rotate' });
+    },
+
     updateCellShapeLive: (cellId, shape) => {
       const s = get();
       applyLive((p) => putShape(p, cellId, shape, s.mode, s.playhead));
@@ -842,6 +938,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     updateCellShape: (cellId, shape) => {
       const s = get();
       applyLiveWithHistory((p) => putShape(p, cellId, shape, s.mode, s.playhead));
+      trackEvent('shape_used', { shape: shape.kind });
     },
 
     applyShapeToAll: (shape) => {
@@ -927,6 +1024,78 @@ export const useEditorStore = create<EditorState>((set, get) => {
         future: [],
         transientBase: null,
       });
+      trackEventOnce('keyframe', 'feature_used', { feature: 'keyframe' });
+    },
+
+    applyMotionTemplate: (kind) => {
+      const s = get();
+      if (s.mode !== 'motion') return;
+      const p = s.project;
+      if (p.layoutKeys.length !== 1) return;
+      const k0 = p.layoutKeys[0];
+      if (!k0 || k0.cells.length === 0) return;
+      const endTime = roundTime(Math.min(p.duration, Math.max(0.5, p.duration)));
+      if (endTime <= 0.05) return;
+      const endId = uid('key');
+
+      if (kind === 'pushIn') {
+        const newK0: LayoutKey = {
+          ...k0,
+          cells: k0.cells.map((c) => ({
+            ...c,
+            x: 0.5 + (c.x - 0.5) * 0.9,
+            y: 0.5 + (c.y - 0.5) * 0.9,
+            w: c.w * 0.9,
+            h: c.h * 0.9,
+          })),
+        };
+        const endKey: LayoutKey = {
+          ...k0,
+          id: endId,
+          time: endTime,
+          cells: k0.cells.map((c) => ({ ...c })),
+          easing: 'smooth',
+          transition: 'morph',
+        };
+        set({
+          project: { ...p, layoutKeys: [newK0, endKey] },
+          past: [...s.past, p].slice(-60),
+          future: [],
+          transientBase: null,
+        });
+        trackEventOnce('motion_template', 'feature_used', { feature: 'motion_template' });
+        return;
+      }
+
+      // formatShift: animate canvasAspect to its reciprocal within the fixed video frame.
+      const newAspect = clampAspect(1 / k0.canvasAspect);
+      if (Math.abs(newAspect - k0.canvasAspect) < 0.02) return;
+      const endCells = p.layoutManual
+        ? k0.cells.map((c) => ({ ...c }))
+        : regenerateCells(p.presetId, k0.cells.length, newAspect, k0.cells).map((c) => ({ ...c }));
+      let q: Project = ensureCellMetas(p, endCells);
+      const endKey: LayoutKey = {
+        ...k0,
+        id: endId,
+        time: endTime,
+        canvasAspect: newAspect,
+        cells: endCells,
+        easing: 'smooth',
+        transition: 'morph',
+      };
+      q = {
+        ...q,
+        layoutKeys: [k0, endKey],
+        activeCustomPresetId: null,
+      };
+      q = pruneUnusedCellData(q);
+      set({
+        project: q,
+        past: [...s.past, p].slice(-60),
+        future: [],
+        transientBase: null,
+      });
+      trackEventOnce('motion_template', 'feature_used', { feature: 'motion_template' });
     },
 
     removeLayoutKey: (keyId) => {

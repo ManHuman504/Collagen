@@ -1,15 +1,57 @@
 import type { MediaAsset } from '../domain/types';
 import { uid } from '../domain/defaults';
+import { extractMotionPhoto, isJpeg } from './livePhoto';
 
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|svg)$/i;
+const HEIC_EXT = /\.(heic|heif)$/i;
 const VIDEO_EXT = /\.(mp4|m4v|webm|mov|ogv|ogg)$/i;
 
 export function guessMediaKind(file: File): 'image' | 'video' | null {
+  if (HEIC_EXT.test(file.name)) return 'image';
   if (file.type.startsWith('image/')) return 'image';
   if (file.type.startsWith('video/')) return 'video';
   if (IMAGE_EXT.test(file.name)) return 'image';
   if (VIDEO_EXT.test(file.name)) return 'video';
   return null;
+}
+
+export function isHeicFile(name: string, mime?: string): boolean {
+  if (HEIC_EXT.test(name)) return true;
+  return !!mime && /image\/hei[cf]/i.test(mime);
+}
+
+function toAsciiHex(bytes: Uint8Array, start: number, end: number): string {
+  const slice = bytes.subarray(start, Math.min(end, start + 32));
+  let out = '';
+  for (let i = 0; i < slice.length; i += 1) out += slice[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+/** Checks the ISO-BMFF ftyp brand for HEIC/HEIF files even without a trustworthy extension. */
+async function looksLikeHeicBlob(blob: Blob): Promise<boolean> {
+  if (blob.size < 16) return false;
+  try {
+    const head = new Uint8Array(await blob.slice(0, 32).arrayBuffer());
+    if (String.fromCharCode(head[4], head[5], head[6], head[7]) !== 'ftyp') return false;
+    const brand = String.fromCharCode(head[8], head[9], head[10], head[11]);
+    return /^(heic|heix|hevc|hevx|heim|heis|hevm|hevs|mif1|msf1)$/.test(brand) || /heic|heix|mif1/.test(toAsciiHex(head, 8, 32));
+  } catch {
+    return false;
+  }
+}
+
+async function convertHeicToJpeg(blob: Blob): Promise<Blob> {
+  const mod = await import('heic2any');
+  const convert = (mod as unknown as { default?: unknown }).default ?? mod;
+  if (typeof convert !== 'function') throw new Error('heic decoder unavailable');
+  const result = await (convert as (options: { blob: Blob; toType: string; quality: number }) => Promise<Blob | Blob[]>)({
+    blob,
+    toType: 'image/jpeg',
+    quality: 0.92,
+  });
+  const out = Array.isArray(result) ? result[0] : result;
+  if (!out || out.size === 0) throw new Error('heic decode failed');
+  return out.type === 'image/jpeg' ? out : new Blob([out], { type: 'image/jpeg' });
 }
 
 function probeImage(url: string): Promise<{ width: number; height: number }> {
@@ -56,20 +98,267 @@ function probeVideo(url: string): Promise<{ width: number; height: number; durat
   });
 }
 
-export async function probeMediaFile(file: File): Promise<MediaAsset> {
-  const kind = guessMediaKind(file);
-  if (!kind) throw new Error(`unsupported file: ${file.name}`);
-  const url = URL.createObjectURL(file);
+async function probeImageBlob(blob: Blob): Promise<{ url: string; width: number; height: number }> {
+  const url = URL.createObjectURL(blob);
   try {
-    if (kind === 'image') {
-      const { width, height } = await probeImage(url);
-      return { id: uid('media'), name: file.name, kind, url, width, height };
-    }
-    const { width, height, duration } = await probeVideo(url);
-    return { id: uid('media'), name: file.name, kind, url, width, height, duration };
+    const { width, height } = await probeImage(url);
+    return { url, width, height };
   } catch (err) {
     URL.revokeObjectURL(url);
     throw err;
+  }
+}
+
+async function probeVideoBlob(blob: Blob): Promise<{ url: string; width: number; height: number; duration: number }> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const { width, height, duration } = await probeVideo(url);
+    return { url, width, height, duration };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+async function prepareStill(
+  raw: Blob,
+  name: string,
+): Promise<{ url: string; width: number; height: number; stillBlob: Blob }> {
+  let blob = raw;
+  const heicByName = isHeicFile(name, raw.type);
+  if (heicByName || (await looksLikeHeicBlob(raw))) {
+    blob = await convertHeicToJpeg(raw);
+  } else if (!blob.type) {
+    const lower = name.toLowerCase();
+    const type = lower.endsWith('.png')
+      ? 'image/png'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : lower.endsWith('.gif')
+          ? 'image/gif'
+          : 'image/jpeg';
+    blob = new Blob([raw], { type });
+  }
+  const { url, width, height } = await probeImageBlob(blob);
+  return { url, width, height, stillBlob: blob };
+}
+
+async function prepareVideo(raw: Blob, name: string): Promise<{ url: string; width: number; height: number; duration: number; blob: Blob }> {
+  let blob = raw;
+  if (!blob.type) {
+    const lower = name.toLowerCase();
+    const type = lower.endsWith('.mov')
+      ? 'video/quicktime'
+      : lower.endsWith('.webm')
+        ? 'video/webm'
+        : 'video/mp4';
+    blob = new Blob([raw], { type });
+  }
+  const probe = await probeVideoBlob(blob);
+  return { ...probe, blob };
+}
+
+/** Legacy helper kept for single-file probing. */
+export async function probeMediaFile(file: File): Promise<MediaAsset> {
+  const kind = guessMediaKind(file);
+  if (!kind) throw new Error(`unsupported file: ${file.name}`);
+  if (kind === 'image') {
+    const p = await prepareStill(file, file.name);
+    return { id: uid('media'), name: file.name, kind: 'image', url: p.url, width: p.width, height: p.height };
+  }
+  const p = await prepareVideo(file, file.name);
+  return {
+    id: uid('media'),
+    name: file.name,
+    kind: 'video',
+    url: p.url,
+    width: p.width,
+    height: p.height,
+    duration: p.duration,
+  };
+}
+
+export interface PreparedMedia {
+  asset: MediaAsset;
+  /** Blob to persist as the still/first media blob (converted JPEG for HEIC). */
+  stillBlob: Blob;
+  /** Motion clip blob for Live Photos. */
+  motionBlob?: Blob;
+}
+
+export interface PrepareMediaResult {
+  items: PreparedMedia[];
+  failed: string[];
+}
+
+/**
+ * Imports a batch of files, pairing iPhone Live Photos (same basename photo + MOV),
+ * extracting Android Motion Photos from JPEG/HEIC, and converting HEIC stills to JPEG.
+ */
+export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResult> {
+  const items: PreparedMedia[] = [];
+  const failed: string[] = [];
+  if (files.length === 0) return { items, failed };
+
+  const entries = files.map((file, index) => {
+    const kind = guessMediaKind(file);
+    return {
+      file,
+      index,
+      kind,
+      base: fileBaseName(file.name).toLowerCase(),
+      heic: isHeicFile(file.name, file.type),
+    };
+  });
+  type Entry = (typeof entries)[number];
+  const imagesByBase = new Map<string, Entry[]>();
+  const videoByBase = new Map<string, Entry>();
+  for (const e of entries) {
+    if (e.kind === 'image') {
+      const arr = imagesByBase.get(e.base) ?? [];
+      arr.push(e);
+      imagesByBase.set(e.base, arr);
+    } else if (e.kind === 'video' && !videoByBase.has(e.base)) {
+      videoByBase.set(e.base, e);
+    }
+  }
+
+  const consumed = new Set<number>();
+  const pairVideo = new Map<number, Entry>();
+  for (const [base, imgs] of imagesByBase) {
+    const vid = videoByBase.get(base);
+    if (!vid) continue;
+    // Prefer the non-HEIC still for the pair (no decode needed), otherwise the first image.
+    const chosen = imgs.find((i) => !i.heic) ?? imgs[0];
+    pairVideo.set(chosen.index, vid);
+    consumed.add(vid.index);
+    // Extra images sharing the same basename are treated as alternate stills of the same live photo.
+    for (const img of imgs) consumed.add(img.index);
+    consumed.add(chosen.index);
+  }
+
+  for (const entry of entries) {
+    if (entry.kind === null) {
+      failed.push(entry.file.name);
+      continue;
+    }
+    if (entry.kind === 'video') {
+      if (consumed.has(entry.index) && !pairVideo.has(entry.index)) continue;
+      // Paired video entries are handled together with their still image.
+      if ([...pairVideo.values()].some((v) => v.index === entry.index)) continue;
+      try {
+        const v = await prepareVideo(entry.file, entry.file.name);
+        items.push({
+          asset: {
+            id: uid('media'),
+            name: entry.file.name,
+            kind: 'video',
+            url: v.url,
+            width: v.width,
+            height: v.height,
+            duration: v.duration,
+          },
+          stillBlob: v.blob,
+        });
+      } catch {
+        failed.push(entry.file.name);
+      }
+      continue;
+    }
+
+    // Image entry: maybe the chosen still of an iOS live pair.
+    const paired = pairVideo.get(entry.index);
+    if (paired) {
+      try {
+        const still = await prepareStill(entry.file, entry.file.name);
+        const motion = await prepareVideo(paired.file, paired.file.name);
+        items.push({
+          asset: {
+            id: uid('media'),
+            name: entry.file.name,
+            kind: 'image',
+            url: still.url,
+            width: still.width,
+            height: still.height,
+            live: { videoUrl: motion.url, duration: motion.duration, source: 'ios' },
+          },
+          stillBlob: still.stillBlob,
+          motionBlob: motion.blob,
+        });
+      } catch {
+        // Pair failed — try to keep the still at least.
+        if (consumed.has(paired.index)) failed.push(paired.file.name);
+        if (!(await tryStillOnly(entry.file, items))) failed.push(entry.file.name);
+      }
+      continue;
+    }
+    if (consumed.has(entry.index)) {
+      // Was an unchosen alternate still for a paired live photo — already reported as part of the pair.
+      continue;
+    }
+
+    if (entry.kind === 'image') {
+      // Try Android Motion Photo extraction (JPEG/HEIC with embedded MP4 + XMP).
+      let motionHandled = false;
+      if (!/\.(png|webp|gif|avif|bmp|svg)$/i.test(entry.file.name)) {
+        try {
+          const buf = await entry.file.arrayBuffer();
+          const extracted = extractMotionPhoto(new Uint8Array(buf));
+          if (extracted) {
+            try {
+              const stillType = isJpeg(extracted.still) ? 'image/jpeg' : entry.file.type || 'image/heic';
+              const rawStill = new Blob([extracted.still.slice()], { type: stillType });
+              const still = await prepareStill(rawStill, entry.file.name);
+              const rawMotion = new Blob([extracted.motion.slice()], { type: 'video/mp4' });
+              const motion = await prepareVideo(rawMotion, 'motion.mp4');
+              items.push({
+                asset: {
+                  id: uid('media'),
+                  name: entry.file.name,
+                  kind: 'image',
+                  url: still.url,
+                  width: still.width,
+                  height: still.height,
+                  live: { videoUrl: motion.url, duration: motion.duration, source: 'android' },
+                },
+                stillBlob: still.stillBlob,
+                motionBlob: motion.blob,
+              });
+              motionHandled = true;
+            } catch {
+              // Motion clip could not be decoded — fall back to a regular still.
+              motionHandled = false;
+            }
+          }
+        } catch {
+          motionHandled = false;
+        }
+      }
+      if (motionHandled) continue;
+      if (!(await tryStillOnly(entry.file, items))) failed.push(entry.file.name);
+    }
+  }
+
+  return { items, failed };
+}
+
+async function tryStillOnly(file: File, items: PreparedMedia[]): Promise<boolean> {
+  try {
+    const still = await prepareStill(file, file.name);
+    items.push({
+      asset: {
+        id: uid('media'),
+        name: file.name,
+        kind: 'image',
+        url: still.url,
+        width: still.width,
+        height: still.height,
+      },
+      stillBlob: still.stillBlob,
+    });
+    return true;
+  } catch {
+    return false;
   }
 }
 

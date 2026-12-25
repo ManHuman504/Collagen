@@ -4,6 +4,10 @@ import { translateNow } from './i18n';
 import { resolveLanguage, resolveTheme, usePreferencesStore } from './state/preferencesStore';
 import { useEditorStore } from './state/editorStore';
 import { useSaveStatus, saveProject } from './state/persistence';
+import { useContentModals } from './state/contentStore';
+import { useAnalyticsStore } from './state/analyticsStore';
+import { initAnalytics, trackEvent } from './lib/analytics';
+import { eventToCombo, resolveKeybindings } from './lib/keybindings';
 import { KEY_EPS } from './state/projectOps';
 import { importAndPlaceFiles } from './lib/importFlow';
 import { TopBar } from './ui/TopBar';
@@ -13,6 +17,11 @@ import { Inspector } from './ui/Inspector';
 import { Timeline } from './ui/Timeline';
 import { ExportDrawer } from './ui/ExportDrawer';
 import { PreferencesModal } from './ui/PreferencesModal';
+import { WelcomeModal } from './ui/WelcomeModal';
+import { ReleaseNotesModal } from './ui/ReleaseNotesModal';
+import { PrivacyModal } from './ui/PrivacyModal';
+import { RatingPrompt } from './ui/RatingPrompt';
+import { WindowResizeHandles } from './ui/WindowFrame';
 import { ToastViewport } from './ui/Toast';
 
 function useThemeSync() {
@@ -73,51 +82,61 @@ function useShortcuts() {
       const isButtonLike =
         !!target &&
         (target.tagName === 'BUTTON' || target.tagName === 'A' || target.getAttribute('role') === 'button');
-      const mod = e.ctrlKey || e.metaKey;
       const s = useEditorStore.getState();
+      const content = useContentModals.getState();
 
-      if (s.exportOpen || s.preferencesOpen) return;
-
-      if (mod && !e.altKey && e.code === 'KeyZ') {
-        if (isTyping) return;
-        e.preventDefault();
-        if (e.shiftKey) s.redo();
-        else s.undo();
+      if (
+        s.exportOpen ||
+        s.preferencesOpen ||
+        content.releaseNotesOpen ||
+        content.privacyOpen ||
+        useAnalyticsStore.getState().consent === 'unknown'
+      ) {
         return;
       }
-      if (mod && !e.altKey && e.code === 'KeyY') {
+
+      const combo = eventToCombo(e);
+      if (!combo) return;
+      const bindings = resolveKeybindings(usePreferencesStore.getState().keybindings);
+
+      if (combo === bindings.undo) {
+        if (isTyping) return;
+        e.preventDefault();
+        s.undo();
+        return;
+      }
+      if (combo === bindings.redo) {
         if (isTyping) return;
         e.preventDefault();
         s.redo();
         return;
       }
-      if (mod && !e.altKey && e.code === 'KeyE') {
+      if (combo === bindings.export) {
         if (isTyping) return;
         e.preventDefault();
         s.setExportOpen(true);
         return;
       }
-      if (e.key === 'Escape') {
+      if (combo === bindings.deselect) {
+        if (isTyping) return;
         if (s.cropCellId) {
           e.preventDefault();
           s.setCropMode(null);
-          return;
-        }
-        if (s.selectedCellIds.length > 0) {
+        } else if (s.selectedCellIds.length > 0) {
           s.clearSelection();
         }
         return;
       }
-      if (isTyping || isButtonLike || mod || e.altKey) return;
+      if (isTyping || isButtonLike) return;
 
-      if (e.code === 'Space') {
+      if (combo === bindings.playPause) {
         if (s.mode === 'motion') {
           e.preventDefault();
           s.togglePlay();
         }
         return;
       }
-      if (e.code === 'KeyK') {
+      if (combo === bindings.addKey) {
         if (s.mode === 'motion') {
           e.preventDefault();
           if (findKeyAt(s.project.layoutKeys, s.playhead, KEY_EPS)) {
@@ -131,7 +150,7 @@ function useShortcuts() {
         }
         return;
       }
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (combo === bindings.deleteCell) {
         if (s.selectedCellIds.length > 0 && !s.cropCellId) {
           e.preventDefault();
           const ids = [...s.selectedCellIds];
@@ -186,6 +205,10 @@ export default function App() {
   useShortcuts();
   const mode = useEditorStore((s) => s.mode);
 
+  useEffect(() => {
+    initAnalytics();
+  }, []);
+
   return (
     <div
       className={`app${mode === 'motion' ? ' has-timeline' : ''}`}
@@ -209,6 +232,11 @@ export default function App() {
       {mode === 'motion' && <Timeline />}
       <ExportDrawer />
       <PreferencesModal />
+      <WelcomeModal />
+      <ReleaseNotesModal />
+      <PrivacyModal />
+      <RatingPrompt />
+      <WindowResizeHandles />
       <ToastViewport />
     </div>
   );

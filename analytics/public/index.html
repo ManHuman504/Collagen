@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Collagen Command Center</title>
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0b0d" />
+    <meta name="description" content="Collagen Command Center — анонимная статистика приложения «Коллаген», без содержимого проектов." />
+    <link rel="icon" href="/assets/logo.png" type="image/png" />
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="shell topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"><img src="/assets/logo.png" alt="" width="36" height="36" /></span>
+          <div class="brand-text">
+            <h1>Collagen Command Center</h1>
+            <p>Анонимная статистика · без содержимого проектов</p>
+          </div>
+        </div>
+        <div class="controls">
+          <div class="periods" id="periods" role="group" aria-label="Период">
+            <button type="button" data-period="24h" aria-pressed="false">24 часа</button>
+            <button type="button" data-period="7d" aria-pressed="false">7 дней</button>
+            <button type="button" data-period="30d" aria-pressed="true">30 дней</button>
+            <button type="button" data-period="90d" aria-pressed="false">90 дней</button>
+            <button type="button" data-period="6m" aria-pressed="false">6 месяцев</button>
+            <button type="button" data-period="1y" aria-pressed="false">год</button>
+            <button type="button" data-period="all" aria-pressed="false">всё время</button>
+          </div>
+          <button type="button" class="refresh-btn" id="refresh" title="Обновить данные">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <path d="M21 3v6h-6" />
+            </svg>
+            <span>Обновить</span>
+          </button>
+        </div>
+      </div>
+      <div class="shell topbar-meta">
+        <span id="updated">Обновлено —</span>
+        <span class="meta-sep" aria-hidden="true">·</span>
+        <span id="period-range">—</span>
+      </div>
+    </header>
+
+    <main class="shell main" id="main">
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+      <div id="empty-banner" class="empty-banner" hidden></div>
+      <div id="loading" class="loading-state" role="status">Загрузка данных…</div>
+
+      <section class="kpis" id="kpis" aria-label="Ключевые показатели"></section>
+
+      <section class="charts" aria-label="Графики">
+        <article class="card chart-card" id="chart-activity-card"></article>
+        <article class="card chart-card" id="chart-output-card"></article>
+      </section>
+
+      <section class="grid-2" aria-label="Использование, платформы и удержание">
+        <article class="card" id="usage-card"></article>
+        <div class="side-stack">
+          <article class="card" id="platforms-card"></article>
+          <article class="card" id="retention-card"></article>
+        </div>
+      </section>
+
+      <section aria-label="География">
+        <article class="card" id="geo-card"></article>
+      </section>
+
+      <section aria-label="Оценки и отзывы">
+        <article class="card" id="ratings-card"></article>
+      </section>
+
+      <footer class="footer">
+        <p>Данные анонимны: случайный installationId, без IP-адресов, User-Agent, имён файлов и содержимого проектов.</p>
+        <p>
+          Сырые события — 90 дней · агрегаты, установки и оценки — 24 месяца · дни и часы — UTC ·
+          <a href="/api/overview?period=30d" target="_blank" rel="noopener">API /api/overview</a>
+        </p>
+      </footer>
+    </main>
+
+    <div id="tooltip" class="chart-tooltip" role="tooltip" hidden></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

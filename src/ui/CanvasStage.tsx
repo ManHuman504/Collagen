@@ -1,13 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
+  ArrowUpToLine,
   Check,
   Crop,
+  Eraser,
   ImagePlus,
   Maximize2,
+  RotateCcw,
+  RotateCw,
+  Trash2,
+  Upload,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import type { Project, SceneCell } from '../domain/types';
+import type { Project, SceneCell, SceneFrame } from '../domain/types';
 import { evaluateCrop, evaluateScene } from '../domain';
 import { renderScene } from '../render/renderScene';
 import { useEditorStore } from '../state/editorStore';
@@ -151,13 +158,16 @@ function radiusForCell(cell: SceneCell, rectW: number, rectH: number): string | 
 export function CanvasStage() {
   const project = useEditorStore((s) => s.project);
   const mode = useEditorStore((s) => s.mode);
-  const playhead = useEditorStore((s) => s.playhead);
+  const playing = useEditorStore((s) => s.playing);
+  // While playing, time is driven by the imperative playback loop below; React must not
+  // re-render the whole stage 60 times per second.
+  const playhead = useEditorStore((s) => (s.playing ? 0 : s.playhead));
   const selectedCellIds = useEditorStore((s) => s.selectedCellIds);
   const cropCellId = useEditorStore((s) => s.cropCellId);
   const leftTab = useEditorStore((s) => s.leftTab);
   const { t } = useT();
 
-  const time = mode === 'motion' ? playhead : 0;
+  const time = mode === 'motion' && !playing ? playhead : 0;
   const scene = useMemo(() => evaluateScene(project, time), [project, time]);
 
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -178,14 +188,15 @@ export function CanvasStage() {
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
   const [dragOver, setDragOver] = useState(false);
   const [videoNudge, setVideoNudge] = useState(0);
-  const playing = useEditorStore((s) => s.playing);
+  const [ctxMenu, setCtxMenu] = useState<{ cellId: string; x: number; y: number } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement>(null);
 
   const hasVideoCells = useMemo(
     () =>
       scene.cells.some((c) => {
         const meta = project.cells[c.cellId];
         const asset = meta?.mediaId ? project.media.find((m) => m.id === meta.mediaId) : null;
-        return asset?.kind === 'video';
+        return asset?.kind === 'video' || !!asset?.live;
       }),
     [scene.cells, project.cells, project.media],
   );
@@ -246,6 +257,23 @@ export function CanvasStage() {
   });
   latest.current = { project, scene, displayW, displayH, frameAspect, canvasRect, cellsDisplay };
 
+  // Dismiss the cell context menu on outside click / Escape.
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDown = (e: PointerEvent) => {
+      if (!ctxMenuRef.current?.contains(e.target as Node)) setCtxMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
   // While paused with video cells, the renderer seeks video frames in the background.
   // Re-render periodically so freshly decoded preview frames appear without user input.
   useEffect(() => {
@@ -257,6 +285,9 @@ export function CanvasStage() {
   // --------------------------------------------------------------- preview render
   // Renders are serialized through a single offscreen canvas. Concurrent async renders
   // must never interleave (shared canvas + awaited media decode would mix cells).
+  // Jobs are grouped into sessions: a job only blits if its session is still current.
+  // During playback the session stays the same for all frames, so completed frames are
+  // shown immediately even when rendering runs slower than rAF.
   const pumpRender = () => {
     if (activeJobRef.current) return;
     const job = latestJobRef.current;
@@ -273,19 +304,22 @@ export function CanvasStage() {
       });
   };
 
-  useEffect(() => {
-    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-    const bw = Math.max(1, Math.round(displayW * dpr));
-    const bh = Math.max(1, Math.round(displayH * dpr));
-    const seq = ++renderSeq.current;
-    latestJobRef.current = async () => {
+  const makeFrameJob = (
+    p: Project,
+    sc: SceneFrame,
+    bw: number,
+    bh: number,
+    session: number,
+    playingFrame: boolean,
+  ): (() => Promise<void>) => {
+    return async () => {
       const off = offscreenRef.current ?? (offscreenRef.current = document.createElement('canvas'));
       if (off.width !== bw) off.width = bw;
       if (off.height !== bh) off.height = bh;
       const octx = off.getContext('2d');
       if (!octx) return;
-      await renderScene(octx, project, scene, bw, bh, { preview: true });
-      if (seq !== renderSeq.current) return;
+      await renderScene(octx, p, sc, bw, bh, { preview: true, playing: playingFrame });
+      if (session !== renderSeq.current) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
       if (canvas.width !== bw) canvas.width = bw;
@@ -298,8 +332,50 @@ export function CanvasStage() {
       ctx.drawImage(off, 0, 0);
       ctx.restore();
     };
+  };
+
+  // Paused / still preview.
+  useEffect(() => {
+    if (playing && mode === 'motion') return;
+    const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
+    const cap = 2400 / Math.max(1, displayW, displayH);
+    const scale = Math.min(dpr, Math.max(0.5, cap));
+    const bw = Math.max(1, Math.round(displayW * scale));
+    const bh = Math.max(1, Math.round(displayH * scale));
+    const session = ++renderSeq.current;
+    latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
     pumpRender();
-  }, [project, scene, displayW, displayH, videoNudge]);
+  }, [project, scene, displayW, displayH, videoNudge, playing, mode]);
+
+  // Imperative playback loop: reads the current playhead directly from the store and
+  // renders frames without React re-renders or overlay DOM work.
+  useEffect(() => {
+    if (!playing || mode !== 'motion') return;
+    const session = ++renderSeq.current;
+    const playbackScale = Math.min(1, 1280 / Math.max(1, displayW, displayH));
+    const bw = Math.max(1, Math.round(displayW * playbackScale));
+    const bh = Math.max(1, Math.round(displayH * playbackScale));
+    let raf = 0;
+    let stopped = false;
+    const tick = () => {
+      if (stopped) return;
+      const st = useEditorStore.getState();
+      if (st.mode !== 'motion' || !st.playing) return;
+      const sc = evaluateScene(st.project, st.playhead);
+      latestJobRef.current = makeFrameJob(st.project, sc, bw, bh, session, true);
+      pumpRender();
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(raf);
+      // Invalidate in-flight playback frames; the paused effect (or the next playback
+      // session) bumps the session again when it takes over.
+      if (renderSeq.current === session) renderSeq.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, mode, displayW, displayH]);
 
   // --------------------------------------------------------------- crop wheel zoom
   useEffect(() => {
@@ -313,9 +389,14 @@ export function CanvasStage() {
       const tNow = st.mode === 'motion' ? st.playhead : 0;
       const cur = evaluateCrop(st.project, st.cropCellId, tNow);
       const factor = e.deltaY < 0 ? 1.07 : 0.93;
-      const nextZoom = clamp(cur.zoom * factor, 1, 4);
+      const nextZoom = clamp(cur.zoom * factor, 0.2, 4);
       if (wheelTimerRef.current == null) st.beginTransaction();
-      st.updateCropLive(st.cropCellId, { zoom: nextZoom, offsetX: cur.offsetX, offsetY: cur.offsetY });
+      st.updateCropLive(st.cropCellId, {
+        zoom: nextZoom,
+        offsetX: cur.offsetX,
+        offsetY: cur.offsetY,
+        mode: cur.mode ?? 'cover',
+      });
       if (wheelTimerRef.current != null) window.clearTimeout(wheelTimerRef.current);
       wheelTimerRef.current = window.setTimeout(() => {
         wheelTimerRef.current = null;
@@ -412,44 +493,83 @@ export function CanvasStage() {
     const startRect: RectNorm = { x: startCell.x, y: startCell.y, w: startCell.w, h: startCell.h };
     const others = sc.cells.filter((c) => c.cellId !== cellId);
     const cRect = info.canvasRect;
+    const Wpx = Math.max(1, cRect.w);
+    const Hpx = Math.max(1, cRect.h);
     const startX = e.clientX;
     const startY = e.clientY;
-    const thX = 6 / Math.max(1, cRect.w);
-    const thY = 6 / Math.max(1, cRect.h);
+    const thX = 6 / Wpx;
+    const thY = 6 / Hpx;
+    const rot = ((startCell.rotation ?? 0) * Math.PI) / 180;
+    const rotated = Math.abs(rot) > 0.002;
+    const cos = Math.cos(rot);
+    const sin = Math.sin(rot);
+    const sx = handle === 'ne' || handle === 'se' ? 1 : -1;
+    const sy = handle === 'sw' || handle === 'se' ? 1 : -1;
+    const w0px = startRect.w * Wpx;
+    const h0px = startRect.h * Hpx;
+    const minWpx = MIN_CELL * Wpx;
+    const minHpx = MIN_CELL * Hpx;
+    const center0px = {
+      x: cRect.x + (startRect.x + startRect.w / 2) * Wpx,
+      y: cRect.y + (startRect.y + startRect.h / 2) * Hpx,
+    };
+    const rotateVec = (x: number, y: number) => ({ x: x * cos - y * sin, y: x * sin + y * cos });
+    const oppVec = rotateVec((-sx * w0px) / 2, (-sy * h0px) / 2);
+    const fixedOpp = { x: center0px.x + oppVec.x, y: center0px.y + oppVec.y };
     st.beginTransaction();
 
     const onMove = (ev: PointerEvent) => {
-      const dx = (ev.clientX - startX) / Math.max(1, cRect.w);
-      const dy = (ev.clientY - startY) / Math.max(1, cRect.h);
-      let next: RectNorm = { ...startRect };
-      const right = startRect.x + startRect.w;
-      const bottom = startRect.y + startRect.h;
-      if (handle === 'nw' || handle === 'sw') {
-        next.x = Math.min(startRect.x + dx, right - MIN_CELL);
-        next.x = Math.max(0, next.x);
-        next.w = right - next.x;
+      let next: RectNorm;
+      if (!rotated) {
+        const dx = (ev.clientX - startX) / Wpx;
+        const dy = (ev.clientY - startY) / Hpx;
+        next = { ...startRect };
+        const right = startRect.x + startRect.w;
+        const bottom = startRect.y + startRect.h;
+        if (handle === 'nw' || handle === 'sw') {
+          next.x = Math.min(startRect.x + dx, right - MIN_CELL);
+          next.x = Math.max(0, next.x);
+          next.w = right - next.x;
+        } else {
+          next.w = Math.max(MIN_CELL, Math.min(1 - startRect.x, startRect.w + dx));
+        }
+        if (handle === 'nw' || handle === 'ne') {
+          next.y = Math.min(startRect.y + dy, bottom - MIN_CELL);
+          next.y = Math.max(0, next.y);
+          next.h = bottom - next.y;
+        } else {
+          next.h = Math.max(MIN_CELL, Math.min(1 - startRect.y, startRect.h + dy));
+        }
+        if (!ev.altKey) {
+          const snapped = snapResize(next, handle, others, thX, thY);
+          next = {
+            x: clamp(snapped.rect.x, 0, 1 - MIN_CELL),
+            y: clamp(snapped.rect.y, 0, 1 - MIN_CELL),
+            w: clamp(snapped.rect.w, MIN_CELL, 1),
+            h: clamp(snapped.rect.h, MIN_CELL, 1),
+          };
+          if (next.x + next.w > 1) next.w = 1 - next.x;
+          if (next.y + next.h > 1) next.h = 1 - next.y;
+          setGuides(snapped.guides);
+        } else {
+          setGuides({ v: [], h: [] });
+        }
       } else {
-        next.w = Math.max(MIN_CELL, Math.min(1 - startRect.x, startRect.w + dx));
-      }
-      if (handle === 'nw' || handle === 'ne') {
-        next.y = Math.min(startRect.y + dy, bottom - MIN_CELL);
-        next.y = Math.max(0, next.y);
-        next.h = bottom - next.y;
-      } else {
-        next.h = Math.max(MIN_CELL, Math.min(1 - startRect.y, startRect.h + dy));
-      }
-      if (!ev.altKey) {
-        const snapped = snapResize(next, handle, others, thX, thY);
+        // Rotated cell: work in canvas pixel space, keeping the opposite corner fixed.
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        const ldx = dx * cos + dy * sin;
+        const ldy = -dx * sin + dy * cos;
+        const newWpx = clamp(w0px + sx * ldx, minWpx, Wpx);
+        const newHpx = clamp(h0px + sy * ldy, minHpx, Hpx);
+        const oppLocal = rotateVec((-sx * newWpx) / 2, (-sy * newHpx) / 2);
+        const newCenter = { x: fixedOpp.x - oppLocal.x, y: fixedOpp.y - oppLocal.y };
         next = {
-          x: clamp(snapped.rect.x, 0, 1 - MIN_CELL),
-          y: clamp(snapped.rect.y, 0, 1 - MIN_CELL),
-          w: clamp(snapped.rect.w, MIN_CELL, 1),
-          h: clamp(snapped.rect.h, MIN_CELL, 1),
+          x: (newCenter.x - newWpx / 2 - cRect.x) / Wpx,
+          y: (newCenter.y - newHpx / 2 - cRect.y) / Hpx,
+          w: newWpx / Wpx,
+          h: newHpx / Hpx,
         };
-        if (next.x + next.w > 1) next.w = 1 - next.x;
-        if (next.y + next.h > 1) next.h = 1 - next.y;
-        setGuides(snapped.guides);
-      } else {
         setGuides({ v: [], h: [] });
       }
       useEditorStore.getState().updateCellRectLive(cellId, next);
@@ -461,6 +581,45 @@ export function CanvasStage() {
       window.removeEventListener('pointercancel', finish);
       setGuides({ v: [], h: [] });
       useEditorStore.getState().endTransaction();
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  };
+
+  const startRotate = (e: React.PointerEvent, cellId: string) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.button !== 0) return;
+    const st = useEditorStore.getState();
+    const tNow = st.mode === 'motion' ? st.playhead : 0;
+    const sc = evaluateScene(st.project, tNow);
+    const startCell = sc.cells.find((c) => c.cellId === cellId);
+    const disp = latest.current.cellsDisplay.find((c) => c.cell.cellId === cellId);
+    const frameEl = frameRef.current;
+    if (!startCell || !disp || !frameEl) return;
+    const fr = frameEl.getBoundingClientRect();
+    const cx = fr.left + disp.rect.x + disp.rect.w / 2;
+    const cy = fr.top + disp.rect.y + disp.rect.h / 2;
+    const startAngle = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI;
+    const rot0 = startCell.rotation ?? 0;
+    st.beginTransaction();
+    let moved = false;
+
+    const onMove = (ev: PointerEvent) => {
+      const angle = (Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180) / Math.PI;
+      let next = rot0 + (angle - startAngle);
+      if (ev.shiftKey) next = Math.round(next / 15) * 15;
+      else next = Math.round(next * 10) / 10;
+      moved = true;
+      useEditorStore.getState().updateCellRotationLive(cellId, next);
+    };
+    const finish = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      if (moved) useEditorStore.getState().endTransaction();
+      else useEditorStore.getState().cancelTransaction();
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
@@ -493,6 +652,7 @@ export function CanvasStage() {
         zoom: crop.zoom,
         offsetX: crop.offsetX + dx / cellW,
         offsetY: crop.offsetY + dy / cellH,
+        mode: crop.mode ?? 'cover',
       });
     };
     const finish = () => {
@@ -577,7 +737,12 @@ export function CanvasStage() {
       ny = cRect.h > 0 ? (py - cRect.y) / cRect.h : 0.5;
       for (let i = info.cellsDisplay.length - 1; i >= 0; i--) {
         const cd = info.cellsDisplay[i];
-        if (px >= cd.rect.x && px <= cd.rect.x + cd.rect.w && py >= cd.rect.y && py <= cd.rect.y + cd.rect.h) {
+        const rad = ((cd.cell.rotation ?? 0) * Math.PI) / 180;
+        const dx = px - (cd.rect.x + cd.rect.w / 2);
+        const dy = py - (cd.rect.y + cd.rect.h / 2);
+        const lx = rad ? dx * Math.cos(rad) + dy * Math.sin(rad) : dx;
+        const ly = rad ? -dx * Math.sin(rad) + dy * Math.cos(rad) : dy;
+        if (Math.abs(lx) <= cd.rect.w / 2 && Math.abs(ly) <= cd.rect.h / 2) {
           targetCellId = cd.cell.cellId;
           break;
         }
@@ -636,6 +801,8 @@ export function CanvasStage() {
   const selectedSet = useMemo(() => new Set(selectedCellIds), [selectedCellIds]);
   const cropActive = !!cropCellId && cellsDisplay.some((c) => c.cell.cellId === cropCellId);
   const isEmpty = cellsDisplay.length === 0;
+  const ctxEntry = ctxMenu ? cellsDisplay.find((c) => c.cell.cellId === ctxMenu.cellId) ?? null : null;
+  const closeCtx = () => setCtxMenu(null);
 
   const guidesRender = guides.v.length || guides.h.length ? (
     <>
@@ -695,8 +862,8 @@ export function CanvasStage() {
       >
         <canvas ref={canvasRef} className="stage-canvas" style={{ width: '100%', height: '100%' }} />
 
-        <div className="stage-overlay">
-          {Math.abs(scene.canvasAspect - frameAspect) > 0.015 && (
+        <div className={`stage-overlay${playing ? ' is-hidden' : ''}`} aria-hidden={playing}>
+          {!playing && Math.abs(scene.canvasAspect - frameAspect) > 0.015 && (
             <div
               className="canvas-bounds"
               style={{
@@ -712,6 +879,7 @@ export function CanvasStage() {
             const selected = selectedSet.has(cell.cellId);
             const cropping = cropCellId === cell.cellId;
             const radius = radiusForCell(cell, rect.w, rect.h);
+            const rot = cell.rotation ?? 0;
             return (
               <div
                 key={cell.cellId}
@@ -730,10 +898,22 @@ export function CanvasStage() {
                   width: rect.w,
                   height: rect.h,
                   borderRadius: radius,
+                  transform: rot ? `rotate(${rot}deg)` : undefined,
                 }}
                 onPointerDown={(e) => {
                   if (cropping) startCropPan(e, cell.cellId);
                   else startMove(e, cell.cellId);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const st = useEditorStore.getState();
+                  if (!st.selectedCellIds.includes(cell.cellId)) st.selectCell(cell.cellId);
+                  setCtxMenu({
+                    cellId: cell.cellId,
+                    x: Math.max(8, Math.min(e.clientX, window.innerWidth - 236)),
+                    y: Math.max(8, Math.min(e.clientY, window.innerHeight - 330)),
+                  });
                 }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
@@ -758,25 +938,44 @@ export function CanvasStage() {
 
           {cellsDisplay
             .filter(({ cell }) => selectedSet.has(cell.cellId))
-            .map(({ cell, rect }) => (
-              <div
-                key={`sel-${cell.cellId}`}
-                className="cell-selection"
-                style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
-              >
-                {(['nw', 'ne', 'sw', 'se'] as Handle[]).map((h) => (
+            .map(({ cell, rect }) => {
+              const rot = cell.rotation ?? 0;
+              return (
+                <div
+                  key={`sel-${cell.cellId}`}
+                  className="cell-selection"
+                  style={{
+                    left: rect.x,
+                    top: rect.y,
+                    width: rect.w,
+                    height: rect.h,
+                    transform: rot ? `rotate(${rot}deg)` : undefined,
+                  }}
+                >
                   <button
-                    key={h}
                     type="button"
                     tabIndex={-1}
-                    aria-label={h}
-                    data-handle={h}
-                    className={`resize-handle handle-${h}`}
-                    onPointerDown={(e) => startResize(e, cell.cellId, h)}
-                  />
-                ))}
-              </div>
-            ))}
+                    aria-label={t('inspector.rotate')}
+                    title={`${t('inspector.rotate')} · Shift — шаг 15°`}
+                    className="rotate-handle"
+                    onPointerDown={(e) => startRotate(e, cell.cellId)}
+                  >
+                    <RotateCw size={12} />
+                  </button>
+                  {(['nw', 'ne', 'sw', 'se'] as Handle[]).map((h) => (
+                    <button
+                      key={h}
+                      type="button"
+                      tabIndex={-1}
+                      aria-label={h}
+                      data-handle={h}
+                      className={`resize-handle handle-${h}`}
+                      onPointerDown={(e) => startResize(e, cell.cellId, h)}
+                    />
+                  ))}
+                </div>
+              );
+            })}
 
           {guidesRender}
         </div>
@@ -855,6 +1054,131 @@ export function CanvasStage() {
           <Maximize2 size={15} />
         </button>
       </div>
+
+      {ctxMenu && ctxEntry && (
+        <div
+          ref={ctxMenuRef}
+          className="context-menu"
+          role="menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {ctxEntry.hasMedia ? (
+            <>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={() => {
+                  const st = useEditorStore.getState();
+                  closeCtx();
+                  st.setCropMode(st.cropCellId === ctxEntry.cell.cellId ? null : ctxEntry.cell.cellId);
+                }}
+              >
+                <Crop size={15} />
+                <span>
+                  {cropCellId === ctxEntry.cell.cellId ? t('inspector.cropActive') : t('inspector.crop')}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={() => {
+                  closeCtx();
+                  openPickerForCell(ctxEntry.cell.cellId);
+                }}
+              >
+                <Upload size={15} />
+                <span>{t('action.replace')}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="ctx-item"
+              role="menuitem"
+              onClick={() => {
+                closeCtx();
+                openPickerForCell(ctxEntry.cell.cellId);
+              }}
+            >
+              <ImagePlus size={15} />
+              <span>{t('stage.chooseFiles')}</span>
+            </button>
+          )}
+          {ctxEntry.hasMedia && (
+            <button
+              type="button"
+              className="ctx-item"
+              role="menuitem"
+              onClick={() => {
+                closeCtx();
+                useEditorStore.getState().removeMediaFromCell(ctxEntry.cell.cellId);
+              }}
+            >
+              <Eraser size={15} />
+              <span>{t('inspector.clearMedia')}</span>
+            </button>
+          )}
+          <div className="ctx-divider" />
+          <button
+            type="button"
+            className="ctx-item"
+            role="menuitem"
+            onClick={() => {
+              closeCtx();
+              useEditorStore.getState().bringForward(ctxEntry.cell.cellId, 'front');
+            }}
+          >
+            <ArrowUpToLine size={15} />
+            <span>{t('inspector.layer.front')}</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            role="menuitem"
+            onClick={() => {
+              closeCtx();
+              useEditorStore.getState().bringForward(ctxEntry.cell.cellId, 'back');
+            }}
+          >
+            <ArrowDownToLine size={15} />
+            <span>{t('inspector.layer.back')}</span>
+          </button>
+          {Math.abs(ctxEntry.cell.rotation ?? 0) > 0.05 && (
+            <button
+              type="button"
+              className="ctx-item"
+              role="menuitem"
+              onClick={() => {
+                closeCtx();
+                const st = useEditorStore.getState();
+                st.beginTransaction();
+                st.updateCellRotationLive(ctxEntry.cell.cellId, 0);
+                st.endTransaction();
+              }}
+            >
+              <RotateCcw size={15} />
+              <span>{t('inspector.rotateReset')}</span>
+            </button>
+          )}
+          <div className="ctx-divider" />
+          <button
+            type="button"
+            className="ctx-item is-danger"
+            role="menuitem"
+            onClick={() => {
+              closeCtx();
+              useEditorStore.getState().deleteCell(ctxEntry.cell.cellId);
+            }}
+          >
+            <Trash2 size={15} />
+            <span>{t('inspector.delete')}</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 }

@@ -15,6 +15,10 @@ export const PRESETS: { id: PresetId; labelKey: string }[] = [
   { id: 'cinema', labelKey: 'preset.cinema' },
   { id: 'strip', labelKey: 'preset.strip' },
   { id: 'organic', labelKey: 'preset.organic' },
+  { id: 'columns', labelKey: 'preset.columns' },
+  { id: 'tiles', labelKey: 'preset.tiles' },
+  { id: 'fan', labelKey: 'preset.fan' },
+  { id: 'spotlight', labelKey: 'preset.spotlight' },
 ];
 
 // ---------------------------------------------------------------------------
@@ -540,10 +544,386 @@ function stripBoxes(ctx: Ctx, n: number): Box[] {
 }
 
 // ---------------------------------------------------------------------------
+// Preset: columns — asymmetric vertical stacks with rhythmically varied cards
+// ---------------------------------------------------------------------------
+
+const COLUMN_WIDTH_WEIGHTS: Record<number, number[]> = {
+  2: [1.24, 0.76],
+  3: [1.18, 0.86, 0.96],
+  4: [1.22, 0.82, 1.06, 0.9],
+};
+const COLUMN_CARD_WEIGHTS = [1.16, 0.88, 1.04, 0.92, 1.1, 0.84];
+
+function columnsBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap } = ctx;
+  if (n === 1) return [R];
+  const geomAspect = R.w / R.h;
+  // Aim for roughly square-ish cards: cols ≈ sqrt(aspect * n), clamped to 2..4.
+  const desired = Math.round(Math.sqrt(geomAspect * n * 0.9));
+  const k = clamp(desired, 2, Math.min(4, n));
+  const weights = COLUMN_WIDTH_WEIGHTS[k] ?? COLUMN_WIDTH_WEIGHTS[3]!;
+  const sumW = weights.reduce((a, b) => a + b, 0);
+  const availW = R.w - gap * (k - 1);
+  const colW = weights.map((w) => (w / sumW) * availW);
+
+  // Extras go to the narrower (right-hand) columns; every column gets at least one card.
+  const base = Math.floor(n / k);
+  const extra = n % k;
+  const counts = new Array<number>(k).fill(base);
+  for (let i = 0; i < extra; i++) counts[k - 1 - i] = counts[k - 1 - i]! + 1;
+
+  const out: Box[] = [];
+  let x = R.x;
+  for (let c = 0; c < k; c++) {
+    const count = counts[c]!;
+    const g = Math.min(gap, R.h / (2 * count));
+    const availH = R.h - g * (count - 1);
+    const ws: number[] = [];
+    let sum = 0;
+    for (let j = 0; j < count; j++) {
+      const w = COLUMN_CARD_WEIGHTS[(j + c * 2) % COLUMN_CARD_WEIGHTS.length]!;
+      ws.push(w);
+      sum += w;
+    }
+    let y = R.y;
+    for (let j = 0; j < count; j++) {
+      const h = (ws[j]! / sum) * availH;
+      out.push({ x, y, w: colW[c]!, h });
+      y += h + g;
+    }
+    x += colW[c]! + gap;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: tiles — equal pixel-space squares, centred block, centred last row
+// ---------------------------------------------------------------------------
+
+function tilesBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap } = ctx;
+  if (n <= 0) return [];
+  const geomAspect = R.w / R.h;
+  let best: { cols: number; rows: number; s: number; g: number } | null = null;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    // Equal gaps in both directions; shrink only for absurdly large counts.
+    const g = Math.min(gap, R.w / (2 * cols), R.h / (2 * rows));
+    const s = Math.min((R.w - g * (cols - 1)) / cols, (R.h - g * (rows - 1)) / rows);
+    if (s <= 0) continue;
+    if (!best) {
+      best = { cols, rows, s, g };
+      continue;
+    }
+    const tieCur = Math.abs(Math.log(cols / rows / geomAspect));
+    const tieBest = Math.abs(Math.log(best.cols / best.rows / geomAspect));
+    const bigger = s > best.s + 1e-9;
+    const tie = Math.abs(s - best.s) <= 1e-9;
+    const betterTie =
+      tieCur < tieBest - 1e-9 || (Math.abs(tieCur - tieBest) <= 1e-9 && cols > best.cols);
+    if (bigger || (tie && betterTie)) best = { cols, rows, s, g };
+  }
+  if (!best) return [R];
+  const { cols, rows, s, g } = best;
+  const blockH = rows * s + (rows - 1) * g;
+  const y0 = R.y + (R.h - blockH) / 2;
+  const out: Box[] = [];
+  for (let r = 0; r < rows; r++) {
+    const inRow = Math.min(cols, n - r * cols);
+    const rowW = inRow * s + (inRow - 1) * g;
+    const rx = R.x + (R.w - rowW) / 2; // every row is centred; so is the last partial one
+    for (let c = 0; c < inRow; c++) {
+      out.push({ x: rx + c * (s + g), y: y0 + r * (s + g), w: s, h: s });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: fan — overlapping polaroid-style cards along an arc (intentional overlap)
+// ---------------------------------------------------------------------------
+
+/**
+ * Fanned cards: all the same 4:5 size, laid along a symmetric arc so neighbours overlap.
+ * Landscape/square canvases fan left→right with the middle raised (left cards tilted
+ * counter-clockwise, right cards clockwise); tall canvases fan top→bottom with the middle
+ * bowed to the left (top cards tilted clockwise, bottom cards counter-clockwise).
+ * Rotated corners are kept inside the inner rect by budgeting the rotation overhang when
+ * sizing and centring the cards. Output order is z-order: outer cards come first, central
+ * cards last (drawn on top).
+ */
+function fanLayout(ctx: Ctx, n: number): { boxes: Box[]; rotations: number[] } {
+  const { R } = ctx;
+  if (n === 1) return { boxes: [R], rotations: [] };
+  const CARD_RATIO = 1.25; // height = 1.25 × width (4:5 portrait cards)
+  // Centre-to-centre spacing as a fraction of card width: tighter as the fan grows,
+  // leaving at least ~28% of each card visible next to its neighbour.
+  const spacing = clamp(0.58 - 0.012 * (n - 2), 0.28, 0.58);
+  const geomAspect = R.w / R.h;
+  const vertical = geomAspect < 0.85;
+  const maxAngle = vertical ? 16 : 22; // degrees at the outermost cards; 0 in the middle
+  const rad = (maxAngle * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  // AABB overhang beyond the unrotated box for a card at maxAngle (as fractions of cw).
+  const overX = (cosA - 1 + CARD_RATIO * sinA) / 2;
+  const overY = (sinA + CARD_RATIO * (cosA - 1)) / 2;
+  const tStep = 2 / (n - 1);
+  const arcDeltaFactor = 1 - (1 - tStep) * (1 - tStep); // max adjacent offset / drop, near the ends
+  // For even counts there is no card exactly at t=0, so the arc's lowest/highest point
+  // is at t=±1/(n-1); account for it when placing the unrotated extents.
+  const tMinSq = n % 2 === 0 ? (1 / (n - 1)) * (1 / (n - 1)) : 0;
+
+  let cards: { t: number; rotation: number; box: Box }[];
+  if (!vertical) {
+    // Horizontal fan: cards fill the width (or are height-capped) and arc upward in the middle.
+    const cwByWidth = R.w / ((n - 1) * spacing + cosA + CARD_RATIO * sinA);
+    const cwByHeight = (0.74 * R.h) / (CARD_RATIO + 2 * 0.74 * overY);
+    const cw = Math.min(cwByWidth, cwByHeight);
+    const ch = cw * CARD_RATIO;
+    const blockW = cw + (n - 1) * spacing * cw;
+    const left = R.x + (R.w - blockW) / 2;
+    const oy = cw * overY;
+    const heff = R.h - 2 * oy;
+    const dropMax = heff - ch;
+    const dropOverlapCap = (ch * 0.85) / Math.max(arcDeltaFactor, 1e-6);
+    const drop = Math.max(0, Math.min(dropMax * 0.72, dropOverlapCap));
+    const vExtent = ch + drop * (1 - tMinSq);
+    const top = R.y + oy + (heff - vExtent) / 2 - drop * tMinSq;
+    cards = [];
+    for (let i = 0; i < n; i++) {
+      const t = -1 + i * tStep;
+      const cx = left + cw / 2 + i * spacing * cw;
+      const cy = top + ch / 2 + drop * t * t;
+      cards.push({
+        t,
+        rotation: maxAngle * t,
+        box: { x: cx - cw / 2, y: cy - ch / 2, w: cw, h: ch },
+      });
+    }
+  } else {
+    // Vertical fan: cards fill the height (or are width-capped) and bow sideways in the middle.
+    const cwByHeight = R.h / (CARD_RATIO * (1 + (n - 1) * spacing) + 2 * overY);
+    const cwByWidth = (0.78 * R.w) / (CARD_RATIO + 2 * 0.78 * overX);
+    const cw = Math.min(cwByWidth, cwByHeight);
+    const ch = cw * CARD_RATIO;
+    const blockH = ch + (n - 1) * spacing * ch;
+    const oy = cw * overY;
+    const heff = R.h - 2 * oy;
+    const top = R.y + oy + (heff - blockH) / 2;
+    const ox = cw * overX;
+    const weff = R.w - 2 * ox;
+    const dropMax = weff - cw;
+    const dropOverlapCap = (cw * 0.85) / Math.max(arcDeltaFactor, 1e-6);
+    const drop = Math.max(0, Math.min(dropMax * 0.72, dropOverlapCap));
+    const hExtent = cw + drop * (1 - tMinSq);
+    const left = R.x + ox + (weff - hExtent) / 2 - drop * tMinSq;
+    cards = [];
+    for (let i = 0; i < n; i++) {
+      const t = -1 + i * tStep;
+      const cy = top + ch / 2 + i * spacing * ch;
+      const cx = left + cw / 2 + drop * t * t;
+      cards.push({
+        t,
+        rotation: -maxAngle * t,
+        box: { x: cx - cw / 2, y: cy - ch / 2, w: cw, h: ch },
+      });
+    }
+  }
+
+  // Centre the visible (rotated) silhouette inside the inner rect. Sizing above already
+  // guarantees that rotated corners fit inside it, so this only distributes the air evenly.
+  let envMinX = Infinity;
+  let envMinY = Infinity;
+  let envMaxX = -Infinity;
+  let envMaxY = -Infinity;
+  for (const c of cards) {
+    const r = (c.rotation * Math.PI) / 180;
+    const cosR = Math.abs(Math.cos(r));
+    const sinR = Math.abs(Math.sin(r));
+    const hw = (c.box.w * cosR + c.box.h * sinR) / 2;
+    const hh = (c.box.w * sinR + c.box.h * cosR) / 2;
+    const cx = c.box.x + c.box.w / 2;
+    const cy = c.box.y + c.box.h / 2;
+    envMinX = Math.min(envMinX, cx - hw);
+    envMaxX = Math.max(envMaxX, cx + hw);
+    envMinY = Math.min(envMinY, cy - hh);
+    envMaxY = Math.max(envMaxY, cy + hh);
+  }
+  const shiftX = R.x + (R.w - (envMaxX - envMinX)) / 2 - envMinX;
+  const shiftY = R.y + (R.h - (envMaxY - envMinY)) / 2 - envMinY;
+  for (const c of cards) {
+    c.box.x += shiftX;
+    c.box.y += shiftY;
+  }
+
+  // Z-order: outermost first, central cards last; on ties the right/lower card sits on top.
+  cards.sort((a, b) => Math.abs(b.t) - Math.abs(a.t) || a.t - b.t);
+  const roundAngle = (deg: number): number => Math.round(deg * 100) / 100;
+  return {
+    boxes: cards.map((c) => c.box),
+    rotations: cards.map((c) => (c.t === 0 ? 0 : roundAngle(c.rotation))),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Preset: spotlight — one large central cell framed by symmetric rows/columns
+// ---------------------------------------------------------------------------
+
+function spotlightBoxes(ctx: Ctx, n: number): Box[] {
+  const { R } = ctx;
+  const gap = Math.min(ctx.gap, R.w * 0.04, R.h * 0.04);
+  if (n === 1) return [R];
+  const geomAspect = R.w / R.h;
+  if (n === 2) {
+    // Two large halves split along the longer canvas axis.
+    if (geomAspect >= 1) {
+      const w = (R.w - gap) / 2;
+      return [
+        { x: R.x, y: R.y, w, h: R.h },
+        { x: R.x + w + gap, y: R.y, w, h: R.h },
+      ];
+    }
+    const h = (R.h - gap) / 2;
+    return [
+      { x: R.x, y: R.y, w: R.w, h },
+      { x: R.x, y: R.y + h + gap, w: R.w, h },
+    ];
+  }
+  if (n === 3) {
+    // Central feature flanked by two narrower strips along the longer canvas axis.
+    const horizontal = geomAspect >= 1;
+    const avail = (horizontal ? R.w : R.h) - 2 * gap;
+    const a = 0.28 * avail;
+    const b = 0.44 * avail;
+    if (horizontal) {
+      const x1 = R.x + a + gap;
+      const x2 = x1 + b + gap;
+      return [
+        { x: R.x, y: R.y, w: a, h: R.h },
+        { x: x1, y: R.y, w: b, h: R.h },
+        { x: x2, y: R.y, w: a, h: R.h },
+      ];
+    }
+    const y1 = R.y + a + gap;
+    const y2 = y1 + b + gap;
+    return [
+      { x: R.x, y: R.y, w: R.w, h: a },
+      { x: R.x, y: y1, w: R.w, h: b },
+      { x: R.x, y: y2, w: R.w, h: a },
+    ];
+  }
+
+  // n >= 4: one central cell + a frame of cells in top/bottom bands and left/right columns.
+  const ring = n - 1;
+  let topCount = 0;
+  let bottomCount = 0;
+  let leftCount = 0;
+  let rightCount = 0;
+  if (n === 4) {
+    // Banner on top + two flank columns; the centre extends to the bottom edge.
+    topCount = 1;
+    leftCount = 1;
+    rightCount = 1;
+  } else {
+    // Top/bottom bands always span the full width, so even on tall canvases keep them
+    // populated enough (f >= 0.4) that no band cell outgrows the central feature.
+    const f = clamp(geomAspect / (geomAspect + 1), 0.4, 0.72); // share of ring cells going to bands
+    if (ring % 2 === 0) {
+      const inBands = clamp(Math.round((ring * f) / 2) * 2, 2, ring - 2);
+      topCount = bottomCount = inBands / 2;
+      leftCount = rightCount = (ring - inBands) / 2;
+    } else if (f >= 0.5) {
+      // Wide/square: the unpaired cell goes to the top band.
+      let inBands = Math.round((ring * f - 1) / 2) * 2 + 1;
+      inBands = clamp(inBands, 3, ring - 2);
+      topCount = (inBands + 1) / 2;
+      bottomCount = (inBands - 1) / 2;
+      leftCount = rightCount = (ring - inBands) / 2;
+    } else {
+      // Tall: the unpaired cell goes to the left column.
+      let inCols = Math.round((ring - ring * f - 1) / 2) * 2 + 1;
+      inCols = clamp(inCols, 3, ring - 2);
+      leftCount = (inCols + 1) / 2;
+      rightCount = (inCols - 1) / 2;
+      topCount = bottomCount = (ring - inCols) / 2;
+    }
+  }
+
+  const share = clamp(0.52 - 0.012 * Math.max(0, n - 6), 0.36, 0.52);
+  let topH = 0;
+  let bottomH = 0;
+  let centerH: number;
+  let leftW = 0;
+  let rightW = 0;
+  let centerW: number;
+  if (n === 4) {
+    topH = 0.24 * R.h;
+    centerH = R.h - topH - gap;
+    centerW = share * R.w;
+    leftW = rightW = (R.w - centerW - 2 * gap) / 2;
+  } else {
+    centerH = R.h * share;
+    centerW = R.w * share;
+    const bandCount = (topCount > 0 ? 1 : 0) + (bottomCount > 0 ? 1 : 0);
+    const bandH = (R.h - centerH - bandCount * gap) / bandCount;
+    topH = topCount > 0 ? bandH : 0;
+    bottomH = bottomCount > 0 ? bandH : 0;
+    const colCount = (leftCount > 0 ? 1 : 0) + (rightCount > 0 ? 1 : 0);
+    const colW = (R.w - centerW - colCount * gap) / colCount;
+    leftW = leftCount > 0 ? colW : 0;
+    rightW = rightCount > 0 ? colW : 0;
+  }
+
+  const midY = R.y + (topH > 0 ? topH + gap : 0);
+  const midX = R.x + (leftW > 0 ? leftW + gap : 0);
+  const innerW = R.w - leftW - rightW - (leftW > 0 ? gap : 0) - (rightW > 0 ? gap : 0);
+  const out: Box[] = [];
+
+  if (topCount > 0) {
+    const g = Math.min(gap, R.w / (2 * topCount));
+    const cw = (R.w - g * (topCount - 1)) / topCount;
+    for (let i = 0; i < topCount; i++) out.push({ x: R.x + i * (cw + g), y: R.y, w: cw, h: topH });
+  }
+  if (leftCount > 0) {
+    const g = Math.min(gap, centerH / (2 * leftCount));
+    const ch = (centerH - g * (leftCount - 1)) / leftCount;
+    for (let i = 0; i < leftCount; i++) {
+      out.push({ x: R.x, y: midY + i * (ch + g), w: leftW, h: ch });
+    }
+  }
+  out.push({ x: midX, y: midY, w: innerW, h: centerH });
+  if (rightCount > 0) {
+    const g = Math.min(gap, centerH / (2 * rightCount));
+    const ch = (centerH - g * (rightCount - 1)) / rightCount;
+    for (let i = 0; i < rightCount; i++) {
+      out.push({ x: R.x + R.w - rightW, y: midY + i * (ch + g), w: rightW, h: ch });
+    }
+  }
+  if (bottomCount > 0) {
+    const g = Math.min(gap, R.w / (2 * bottomCount));
+    const cw = (R.w - g * (bottomCount - 1)) / bottomCount;
+    for (let i = 0; i < bottomCount; i++) {
+      out.push({ x: R.x + i * (cw + g), y: R.y + R.h - bottomH, w: cw, h: bottomH });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Preset: organic — playful shapes on a gently irregular grid
 // ---------------------------------------------------------------------------
 
-const ORGANIC_KINDS: ShapeKind[] = ['ellipse', 'arch', 'pill', 'heart', 'star', 'blob'];
+const ORGANIC_KINDS: ShapeKind[] = [
+  'ellipse',
+  'arch',
+  'leaf',
+  'pill',
+  'heart',
+  'flower',
+  'star',
+  'blob',
+];
 const COL_WEIGHTS = [1.07, 0.95, 1.02, 0.94, 1.05, 0.97, 1.03, 0.93];
 const ROW_WEIGHTS = [0.96, 1.06, 0.94, 1.04, 0.98, 1.05, 0.95];
 
@@ -619,14 +999,32 @@ function isPrime(n: number): boolean {
   return true;
 }
 
+function isPerfectSquare(n: number): boolean {
+  const r = Math.round(Math.sqrt(n));
+  return r > 0 && r * r === n;
+}
+
+/**
+ * Deterministic preset choice from count and aspect. Never picks `fan` (its intentional
+ * overlaps are an artistic choice made by hand, not a default).
+ */
 function resolveAutoPreset(n: number, aspect: number): Exclude<PresetId, 'auto'> {
   if (n <= 2) return 'hero';
   if (n <= 4) return 'bento';
   if (n <= 6) return aspect >= 1.5 ? 'bento' : 'mosaic';
   if (isPrime(n)) return aspect >= 1.45 && n >= 11 ? 'stairs' : 'grid';
+  // Ultra-wide canvases: a few frames look best in a spotlight for small counts, cinema for many.
+  if (aspect >= 2.05) return n <= 10 ? 'spotlight' : 'cinema';
   if (aspect >= 1.45) return 'cinema';
-  if (aspect <= 0.8) return n % 3 === 0 ? 'bento' : 'mosaic';
-  return n % 4 === 0 ? 'bento' : 'mosaic';
+  if (aspect <= 0.8) {
+    if (n % 3 === 0) return n >= 15 ? 'columns' : 'bento';
+    return 'mosaic';
+  }
+  // Square-ish canvases.
+  if (isPerfectSquare(n) && n >= 16) return 'tiles';
+  if (n % 4 === 0) return 'bento';
+  if (n === 10 || n === 14) return 'columns';
+  return 'mosaic';
 }
 
 // ---------------------------------------------------------------------------
@@ -650,7 +1048,12 @@ function nextCellId(used: Set<ID>): ID {
   return id;
 }
 
-function toCells(boxes: Box[], ctx: Ctx, shapeFor: (index: number) => ShapeSpec): CellLayout[] {
+function toCells(
+  boxes: Box[],
+  ctx: Ctx,
+  shapeFor: (index: number) => ShapeSpec,
+  rotationFor?: (index: number) => number | undefined,
+): CellLayout[] {
   const used = new Set<ID>();
   const out: CellLayout[] = [];
   for (let i = 0; i < boxes.length; i++) {
@@ -659,6 +1062,7 @@ function toCells(boxes: Box[], ctx: Ctx, shapeFor: (index: number) => ShapeSpec)
     const y = clamp(b.y / ctx.H, 0, 1);
     const w = Math.max(0, Math.min(b.w / ctx.W, 1 - x));
     const h = Math.max(0, Math.min(b.h / ctx.H, 1 - y));
+    const rotation = rotationFor ? rotationFor(i) : undefined;
     out.push({
       cellId: nextCellId(used),
       x,
@@ -667,6 +1071,7 @@ function toCells(boxes: Box[], ctx: Ctx, shapeFor: (index: number) => ShapeSpec)
       h,
       shape: cloneShape(shapeFor(i)),
       opacity: 1,
+      ...(rotation !== undefined && Number.isFinite(rotation) ? { rotation } : {}),
     });
   }
   return out;
@@ -693,6 +1098,16 @@ export function generateLayout(
   if (resolved === 'organic') {
     const { boxes, shapes } = organicLayout(ctx, n);
     return toCells(boxes, ctx, (i) => shapes[i] ?? { kind: 'ellipse' });
+  }
+  if (resolved === 'fan') {
+    // Fan is the only preset that sets rotation (cards spread out like a hand fan).
+    const { boxes, rotations } = fanLayout(ctx, n);
+    return toCells(
+      boxes,
+      ctx,
+      () => ({ kind: 'round', radius: 0.055 }),
+      (i) => rotations[i],
+    );
   }
 
   let boxes: Box[];
@@ -725,6 +1140,18 @@ export function generateLayout(
     case 'strip':
       boxes = stripBoxes(ctx, n);
       shape = { kind: 'round', radius: 0.036 };
+      break;
+    case 'columns':
+      boxes = columnsBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.055 };
+      break;
+    case 'tiles':
+      boxes = tilesBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.055 };
+      break;
+    case 'spotlight':
+      boxes = spotlightBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.055 };
       break;
     default:
       boxes = gridBoxes(ctx.R, n, ctx.gap);

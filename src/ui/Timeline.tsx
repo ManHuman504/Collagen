@@ -6,6 +6,7 @@ import {
   Plus,
   Repeat2,
   SkipBack,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ export function Timeline() {
   const setPlayhead = useEditorStore((s) => s.setPlayhead);
   const setLoop = useEditorStore((s) => s.setLoop);
   const addLayoutKey = useEditorStore((s) => s.addLayoutKey);
+  const applyMotionTemplate = useEditorStore((s) => s.applyMotionTemplate);
   const removeLayoutKey = useEditorStore((s) => s.removeLayoutKey);
   const setLayoutKeyMeta = useEditorStore((s) => s.setLayoutKeyMeta);
   const setLayoutKeyTimeLive = useEditorStore((s) => s.setLayoutKeyTimeLive);
@@ -63,6 +65,24 @@ export function Timeline() {
   const [popover, setPopover] = useState<PopoverState>(null);
   const [durDraft, setDurDraft] = useState(cleanNumber(project.duration, 1));
   const [durFocused, setDurFocused] = useState(false);
+  const [animOpen, setAnimOpen] = useState(false);
+  const animRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!animOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!animRef.current?.contains(e.target as Node)) setAnimOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setAnimOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [animOpen]);
 
   useEffect(() => {
     const el = tracksRef.current;
@@ -289,6 +309,53 @@ export function Timeline() {
 
         <div className="tl-toolbar-right">
           <span className="tl-hint">{t('timeline.autoKeyHint')}</span>
+          <div className="tl-anim-wrap" ref={animRef}>
+            <button
+              type="button"
+              className="btn-soft btn-small tl-anim-btn"
+              title={t('motion.quickTitle')}
+              onClick={() => setAnimOpen((v) => !v)}
+            >
+              <Sparkles size={14} />
+              <span>{t('motion.quick')}</span>
+            </button>
+            {animOpen && (
+              <div className="tl-anim-popover" role="menu">
+                <div className="tl-anim-title">{t('motion.quickTitle')}</div>
+                <button
+                  type="button"
+                  className="tl-anim-item"
+                  disabled={keys.length !== 1 || scene.cells.length === 0}
+                  onClick={() => {
+                    applyMotionTemplate('pushIn');
+                    setAnimOpen(false);
+                    showToast(t('motion.applied'), 'success');
+                  }}
+                >
+                  <strong>{t('motion.pushIn')}</strong>
+                  <small>{t('motion.pushInHint')}</small>
+                </button>
+                <button
+                  type="button"
+                  className="tl-anim-item"
+                  disabled={keys.length !== 1 || scene.cells.length === 0 || Math.abs(scene.canvasAspect - 1) < 0.02}
+                  onClick={() => {
+                    applyMotionTemplate('formatShift');
+                    setAnimOpen(false);
+                    showToast(t('motion.applied'), 'success');
+                  }}
+                >
+                  <strong>{t('motion.formatShift')}</strong>
+                  <small>
+                    {keys.length === 1 && Math.abs(scene.canvasAspect - 1) < 0.02
+                      ? t('motion.squareHint')
+                      : t('motion.formatShiftHint')}
+                  </small>
+                </button>
+                {keys.length !== 1 && <div className="tl-anim-note">{t('motion.templatesNeedBase')}</div>}
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className={`icon-btn icon-btn-dark${loop ? ' is-on' : ''}`}

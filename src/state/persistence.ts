@@ -82,6 +82,14 @@ export async function saveMediaBlob(id: string, blob: Blob): Promise<boolean> {
   });
 }
 
+function motionBlobKey(id: string): string {
+  return `${id}:motion`;
+}
+
+export async function saveMotionBlob(id: string, blob: Blob): Promise<boolean> {
+  return saveMediaBlob(motionBlobKey(id), blob);
+}
+
 async function getMediaBlob(id: string): Promise<Blob | null> {
   const db = await openDb();
   if (!db) return null;
@@ -119,7 +127,11 @@ export async function clearMediaStore(): Promise<void> {
 function serializeProject(project: Project): Project {
   return {
     ...project,
-    media: project.media.map((m) => ({ ...m, url: '' })),
+    media: project.media.map((m) => ({
+      ...m,
+      url: '',
+      ...(m.live ? { live: { ...m.live, videoUrl: '' } } : {}),
+    })),
   };
 }
 
@@ -146,7 +158,20 @@ export async function loadProject(): Promise<Project | null> {
       missing.add(meta.id);
       continue;
     }
-    restoredMedia.push({ ...meta, url: URL.createObjectURL(blob) });
+    let live = meta.live;
+    if (live) {
+      const motionBlob = await getMediaBlob(motionBlobKey(meta.id));
+      if (motionBlob) {
+        live = { ...live, videoUrl: URL.createObjectURL(motionBlob) };
+      } else {
+        live = undefined;
+      }
+    }
+    restoredMedia.push({
+      ...meta,
+      ...(live ? { live } : {}),
+      url: URL.createObjectURL(blob),
+    });
   }
 
   let cells = saved.cells ?? {};
