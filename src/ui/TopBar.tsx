@@ -43,7 +43,7 @@ async function currentWindow() {
 
 export function TopBar() {
   const { t } = useT();
-  const project = useEditorStore((s) => s.project);
+  const projectName = useEditorStore((s) => s.project.name);
   const mode = useEditorStore((s) => s.mode);
   const pastLen = useEditorStore((s) => s.past.length);
   const futureLen = useEditorStore((s) => s.future.length);
@@ -62,15 +62,15 @@ export function TopBar() {
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
-  const [draft, setDraft] = useState(project.name);
+  const [draft, setDraft] = useState(projectName);
   const [tauri] = useState(isTauri);
   const [maximized, setMaximized] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!editingName) setDraft(project.name);
-  }, [project.name, editingName]);
+    if (!editingName) setDraft(projectName);
+  }, [projectName, editingName]);
 
   useEffect(() => {
     if (!tauri) return;
@@ -120,16 +120,17 @@ export function TopBar() {
   const commitName = () => {
     setEditingName(false);
     const next = draft.trim().replace(/\s+/g, ' ');
-    if (next !== project.name) renameProject(next);
+    if (next !== projectName) renameProject(next);
   };
 
   const cancelName = () => {
-    setDraft(project.name);
+    setDraft(projectName);
     setEditingName(false);
   };
 
   const handleNew = () => {
     setMenuOpen(false);
+    const project = useEditorStore.getState().project;
     const dirty =
       project.media.length > 0 ||
       project.layoutKeys.length > 1 ||
@@ -258,13 +259,13 @@ export function TopBar() {
           ref={nameInputRef}
           className="project-name-input"
           style={{ width: `${inputCh}ch` }}
-          value={editingName ? draft : project.name}
+          value={editingName ? draft : projectName}
           placeholder={t('project.untitled')}
           spellCheck={false}
           maxLength={64}
           onFocus={(e) => {
             setEditingName(true);
-            setDraft(project.name);
+            setDraft(projectName);
             requestAnimationFrame(() => e.target.select());
           }}
           onChange={(e) => {

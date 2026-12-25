@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Clapperboard,
@@ -97,7 +97,7 @@ function PreviewCells({
   );
 }
 
-function PresetPreview({
+const PresetPreview = memo(function PresetPreview({
   presetId,
   count,
   aspect,
@@ -126,9 +126,9 @@ function PresetPreview({
       boxRef={boxRef}
     />
   );
-}
+});
 
-function CustomPresetPreview({
+const CustomPresetPreview = memo(function CustomPresetPreview({
   cells,
   aspect,
   active,
@@ -145,7 +145,7 @@ function CustomPresetPreview({
     return { fitW, fitH };
   }, [aspect, box.w, box.h]);
   return <PreviewCells cells={cells} fitW={dims.fitW} fitH={dims.fitH} active={active} boxRef={boxRef} />;
-}
+});
 
 function insertMediaAsset(assetId: string) {
   const st = useEditorStore.getState();
@@ -249,6 +249,12 @@ function MediaPanel() {
   const [dragOver, setDragOver] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ assetId: string; x: number; y: number } | null>(null);
   const ctxRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const reset = () => setDragOver(false);
+    window.addEventListener('collagen:external-drag-end', reset);
+    return () => window.removeEventListener('collagen:external-drag-end', reset);
+  }, []);
 
   useEffect(() => {
     if (!ctxMenu) return;

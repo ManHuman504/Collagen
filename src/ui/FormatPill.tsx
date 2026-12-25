@@ -67,6 +67,14 @@ function AspectGrid({
   );
 }
 
+function normalizeHex(color: string): string {
+  if (/^#[0-9a-fA-F]{6}$/.test(color)) return color;
+  if (/^#[0-9a-fA-F]{3}$/.test(color)) {
+    return `#${color[1]}${color[1]}${color[2]}${color[2]}${color[3]}${color[3]}`;
+  }
+  return '#f2efe8';
+}
+
 function BackgroundPicker({ project }: { project: Project }) {
   const { t } = useT();
   const mode = useEditorStore((s) => s.mode);
@@ -106,19 +114,90 @@ function BackgroundPicker({ project }: { project: Project }) {
   );
 }
 
-function normalizeHex(color: string): string {
-  if (/^#[0-9a-fA-F]{6}$/.test(color)) return color;
-  if (/^#[0-9a-fA-F]{3}$/.test(color)) {
-    return `#${color[1]}${color[1]}${color[2]}${color[2]}${color[3]}${color[3]}`;
-  }
-  return '#f2efe8';
-}
-
-export function FormatPill() {
+/** Full popover content subscribes to the whole project only while open. */
+function FormatPopover() {
   const { t } = useT();
   const project = useEditorStore((s) => s.project);
   const mode = useEditorStore((s) => s.mode);
   const playhead = useEditorStore((s) => (s.playing ? 0 : s.playhead));
+  const setFrameAspect = useEditorStore((s) => s.setFrameAspect);
+  const setCanvasAspect = useEditorStore((s) => s.setCanvasAspect);
+
+  const scene = evaluateScene(project, mode === 'motion' ? playhead : 0);
+  const frameAspect = project.frameAspect;
+  const canvasAspect = scene.canvasAspect;
+
+  return (
+    <div className="popover format-popover" role="dialog" aria-label={t('format.frame')}>
+      {mode === 'still' ? (
+        <div className="popover-section">
+          <div className="popover-label-row">
+            <div className="popover-label">{t('format.frame')}</div>
+            <button
+              type="button"
+              className="popover-rotate-btn"
+              title={t('format.rotateFrame')}
+              onClick={() => setFrameAspect(1 / frameAspect)}
+            >
+              <RotateCw size={13} />
+              <span>{t('format.orientation')}</span>
+            </button>
+          </div>
+          <AspectGrid value={frameAspect} onPick={(a) => setFrameAspect(a)} />
+        </div>
+      ) : (
+        <>
+          <div className="popover-section">
+            <div className="popover-label-row">
+              <div className="popover-label">{t('format.frame')}</div>
+              <button
+                type="button"
+                className="popover-rotate-btn"
+                title={t('format.rotateFrame')}
+                onClick={() => setFrameAspect(1 / frameAspect)}
+              >
+                <RotateCw size={13} />
+                <span>{t('format.orientation')}</span>
+              </button>
+            </div>
+            <p className="popover-hint">{t('format.frameHint')}</p>
+            <AspectGrid value={frameAspect} onPick={(a) => setFrameAspect(a)} />
+          </div>
+          <div className="popover-section">
+            <div className="popover-label-row">
+              <div className="popover-label">
+                {t('format.canvas')}
+                <span className="keyed-badge" title={t('format.canvasHint')}>
+                  <KeyRound size={12} />
+                </span>
+              </div>
+              <button
+                type="button"
+                className="popover-rotate-btn"
+                title={t('format.rotateCanvas')}
+                onClick={() => setCanvasAspect(1 / canvasAspect)}
+              >
+                <RotateCw size={13} />
+                <span>{t('format.orientation')}</span>
+              </button>
+            </div>
+            <p className="popover-hint">{t('format.canvasHint')}</p>
+            <AspectGrid value={canvasAspect} onPick={(a) => setCanvasAspect(a)} />
+          </div>
+        </>
+      )}
+      <BackgroundPicker project={project} />
+    </div>
+  );
+}
+
+export function FormatPill() {
+  const { t } = useT();
+  const mode = useEditorStore((s) => s.mode);
+  const frameAspect = useEditorStore((s) => s.project.frameAspect);
+  const canvasAspect = useEditorStore((s) =>
+    evaluateScene(s.project, s.mode === 'motion' ? (s.playing ? 0 : s.playhead) : 0).canvasAspect,
+  );
   const setFrameAspect = useEditorStore((s) => s.setFrameAspect);
   const setCanvasAspect = useEditorStore((s) => s.setCanvasAspect);
   const [open, setOpen] = useState(false);
@@ -140,14 +219,10 @@ export function FormatPill() {
     };
   }, [open]);
 
-  const scene = evaluateScene(project, mode === 'motion' ? playhead : 0);
-  const frameAspect = project.frameAspect;
-  const canvasAspect = scene.canvasAspect;
   const pillText =
     mode === 'motion'
       ? t('format.framePill', { ratio: aspectLabel(frameAspect) })
       : aspectLabel(frameAspect);
-
   const quickAspect = mode === 'motion' ? canvasAspect : frameAspect;
   const canQuickRotate = Math.abs(quickAspect - 1) > 0.015;
 
@@ -179,68 +254,7 @@ export function FormatPill() {
         </button>
       </div>
 
-      {open && (
-        <div className="popover format-popover" role="dialog" aria-label={t('format.frame')}>
-          {mode === 'still' ? (
-            <div className="popover-section">
-              <div className="popover-label-row">
-                <div className="popover-label">{t('format.frame')}</div>
-                <button
-                  type="button"
-                  className="popover-rotate-btn"
-                  title={t('format.rotateFrame')}
-                  onClick={() => setFrameAspect(1 / frameAspect)}
-                >
-                  <RotateCw size={13} />
-                  <span>{t('format.orientation')}</span>
-                </button>
-              </div>
-              <AspectGrid value={frameAspect} onPick={(a) => setFrameAspect(a)} />
-            </div>
-          ) : (
-            <>
-              <div className="popover-section">
-                <div className="popover-label-row">
-                  <div className="popover-label">{t('format.frame')}</div>
-                  <button
-                    type="button"
-                    className="popover-rotate-btn"
-                    title={t('format.rotateFrame')}
-                    onClick={() => setFrameAspect(1 / frameAspect)}
-                  >
-                    <RotateCw size={13} />
-                    <span>{t('format.orientation')}</span>
-                  </button>
-                </div>
-                <p className="popover-hint">{t('format.frameHint')}</p>
-                <AspectGrid value={frameAspect} onPick={(a) => setFrameAspect(a)} />
-              </div>
-              <div className="popover-section">
-                <div className="popover-label-row">
-                  <div className="popover-label">
-                    {t('format.canvas')}
-                    <span className="keyed-badge" title={t('format.canvasHint')}>
-                      <KeyRound size={12} />
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="popover-rotate-btn"
-                    title={t('format.rotateCanvas')}
-                    onClick={() => setCanvasAspect(1 / canvasAspect)}
-                  >
-                    <RotateCw size={13} />
-                    <span>{t('format.orientation')}</span>
-                  </button>
-                </div>
-                <p className="popover-hint">{t('format.canvasHint')}</p>
-                <AspectGrid value={canvasAspect} onPick={(a) => setCanvasAspect(a)} />
-              </div>
-            </>
-          )}
-          <BackgroundPicker project={project} />
-        </div>
-      )}
+      {open && <FormatPopover />}
     </div>
   );
 }

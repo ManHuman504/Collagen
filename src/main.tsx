@@ -7,6 +7,17 @@ import { resolveTheme, usePreferencesStore } from './state/preferencesStore';
 import { loadProject } from './state/persistence';
 import { useEditorStore } from './state/editorStore';
 
+// Needed before React mounts: without this WebKit may navigate to a dropped file and show it full-screen.
+if (typeof window !== 'undefined') {
+  const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  window.addEventListener('dragover', (e) => {
+    if (isFileDrag(e)) e.preventDefault();
+  }, true);
+  window.addEventListener('drop', (e) => {
+    if (isFileDrag(e)) e.preventDefault();
+  }, true);
+}
+
 async function boot() {
   // Apply the theme before the first paint to avoid a flash.
   const prefs = usePreferencesStore.getState();

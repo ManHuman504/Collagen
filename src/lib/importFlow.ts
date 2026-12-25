@@ -7,6 +7,7 @@ export async function importAndPlaceFiles(
   files: File[],
   targetCellId: string | null = null,
   point: { x: number; y: number } | null = null,
+  opts: { appendIfFull?: boolean } = {},
 ): Promise<MediaAsset[]> {
   if (files.length === 0) return [];
   const store = useEditorStore.getState();
@@ -20,6 +21,7 @@ export async function importAndPlaceFiles(
       assets.map((a) => a.id),
       targetCellId,
       point,
+      opts,
     );
   }
   return assets;

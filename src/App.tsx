@@ -199,10 +199,88 @@ function AutosaveBridge() {
   return null;
 }
 
+/** Handles OS file drops anywhere in the window and stops WebKit from navigating to the file. */
+function useGlobalFileDrop() {
+  useEffect(() => {
+    const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    const endVisual = () => window.dispatchEvent(new Event('collagen:external-drag-end'));
+
+    const onDragEnter = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (!isFileDrag(e)) return;
+      if (!e.relatedTarget) endVisual();
+    };
+    const onDrop = (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!isFileDrag(e) && files.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      endVisual();
+      if (files.length === 0) return;
+      useEditorStore.getState().setPlaying(false);
+
+      const stack =
+        typeof document.elementsFromPoint === 'function'
+          ? document.elementsFromPoint(e.clientX, e.clientY)
+          : [document.elementFromPoint(e.clientX, e.clientY)];
+      const cellEl = stack
+        .map((n) => (n as HTMLElement | null)?.closest?.('[data-cell-id]') as HTMLElement | null)
+        .find((el): el is HTMLElement => !!el);
+      const targetCellId = cellEl?.getAttribute('data-cell-id') ?? null;
+      const el = stack[0] as HTMLElement | null;
+      const inStage = !!el?.closest('.stage-body') || !!cellEl;
+
+      let point: { x: number; y: number } | null = null;
+      if (inStage && !targetCellId) {
+        const frame = document.querySelector('.stage-frame') as HTMLElement | null;
+        const overlay = document.querySelector('.stage-overlay') as HTMLElement | null;
+        const ds = overlay?.dataset;
+        if (frame && ds && ds.canvasW && ds.canvasH) {
+          const fr = frame.getBoundingClientRect();
+          const cx = parseFloat(ds.canvasX || '0');
+          const cy = parseFloat(ds.canvasY || '0');
+          const w = parseFloat(ds.canvasW);
+          const h = parseFloat(ds.canvasH);
+          if (w > 0.5 && h > 0.5) {
+            point = {
+              x: Math.max(0, Math.min(1, (e.clientX - fr.left - cx) / w)),
+              y: Math.max(0, Math.min(1, (e.clientY - fr.top - cy) / h)),
+            };
+          }
+        }
+        if (!point) point = { x: 0.5, y: 0.5 };
+      }
+
+      void importAndPlaceFiles(files, targetCellId, targetCellId ? null : point, { appendIfFull: true });
+    };
+
+    window.addEventListener('dragenter', onDragEnter, true);
+    window.addEventListener('dragover', onDragOver, true);
+    window.addEventListener('dragleave', onDragLeave, true);
+    window.addEventListener('drop', onDrop, true);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter, true);
+      window.removeEventListener('dragover', onDragOver, true);
+      window.removeEventListener('dragleave', onDragLeave, true);
+      window.removeEventListener('drop', onDrop, true);
+    };
+  }, []);
+}
+
 export default function App() {
   useThemeSync();
   usePlayback();
   useShortcuts();
+  useGlobalFileDrop();
   const mode = useEditorStore((s) => s.mode);
 
   useEffect(() => {
@@ -210,18 +288,7 @@ export default function App() {
   }, []);
 
   return (
-    <div
-      className={`app${mode === 'motion' ? ' has-timeline' : ''}`}
-      onDragOver={(e) => {
-        if (Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
-      }}
-      onDrop={(e) => {
-        if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
-        e.preventDefault();
-        const files = Array.from(e.dataTransfer.files || []);
-        if (files.length > 0) void importAndPlaceFiles(files);
-      }}
-    >
+    <div className={`app${mode === 'motion' ? ' has-timeline' : ''}`}>
       <AutosaveBridge />
       <TopBar />
       <div className="workspace">

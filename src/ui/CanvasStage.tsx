@@ -22,6 +22,48 @@ import { useT } from '../i18n';
 import { clamp, getCanvasRect } from '../lib/geometry';
 import { importAndPlaceFiles } from '../lib/importFlow';
 
+function rafThrottle<T>(fn: (arg: T) => void) {
+  let raf: number | null = null;
+  let pending: T | null = null;
+  let hasPending = false;
+  const run = () => {
+    raf = null;
+    if (hasPending) {
+      const arg = pending as T;
+      pending = null;
+      hasPending = false;
+      fn(arg);
+    }
+  };
+  return {
+    push(arg: T) {
+      pending = arg;
+      hasPending = true;
+      if (raf == null) raf = requestAnimationFrame(run);
+    },
+    flush() {
+      if (raf != null) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+      if (hasPending) {
+        const arg = pending as T;
+        pending = null;
+        hasPending = false;
+        fn(arg);
+      }
+    },
+    cancel() {
+      if (raf != null) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+      pending = null;
+      hasPending = false;
+    },
+  };
+}
+
 type Handle = 'nw' | 'ne' | 'sw' | 'se';
 const MIN_CELL = 0.04;
 
@@ -188,8 +230,16 @@ export function CanvasStage() {
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
   const [dragOver, setDragOver] = useState(false);
   const [videoNudge, setVideoNudge] = useState(0);
+  const [interacting, setInteracting] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ cellId: string; x: number; y: number } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const renderCtxRef = useRef({
+    displayW: 0,
+    displayH: 0,
+    playing: false,
+    mode: 'still' as 'still' | 'motion',
+    interacting: false,
+  });
 
   const hasVideoCells = useMemo(
     () =>
@@ -256,6 +306,15 @@ export function CanvasStage() {
     cellsDisplay,
   });
   latest.current = { project, scene, displayW, displayH, frameAspect, canvasRect, cellsDisplay };
+
+  useEffect(() => {
+    const reset = () => {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+    };
+    window.addEventListener('collagen:external-drag-end', reset);
+    return () => window.removeEventListener('collagen:external-drag-end', reset);
+  }, []);
 
   // Dismiss the cell context menu on outside click / Escape.
   useEffect(() => {
@@ -337,15 +396,38 @@ export function CanvasStage() {
   // Paused / still preview.
   useEffect(() => {
     if (playing && mode === 'motion') return;
+    const ctx = renderCtxRef.current;
+    if (
+      ctx.displayW !== displayW ||
+      ctx.displayH !== displayH ||
+      ctx.playing !== playing ||
+      ctx.mode !== mode ||
+      ctx.interacting !== interacting
+    ) {
+      renderSeq.current += 1;
+      ctx.displayW = displayW;
+      ctx.displayH = displayH;
+      ctx.playing = playing;
+      ctx.mode = mode;
+      ctx.interacting = interacting;
+    }
+    const session = renderSeq.current;
+
     const dpr = Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
-    const cap = 2400 / Math.max(1, displayW, displayH);
-    const scale = Math.min(dpr, Math.max(0.5, cap));
+    // While dragging/resizing/rotating, render at a lighter resolution; crisp frame follows on release.
+    const lightScale = Math.min(1, 1280 / Math.max(1, displayW, displayH));
+    let scale: number;
+    if (interacting) {
+      scale = lightScale;
+    } else {
+      const cap = 2400 / Math.max(1, displayW, displayH);
+      scale = Math.min(dpr, Math.max(0.5, cap));
+    }
     const bw = Math.max(1, Math.round(displayW * scale));
     const bh = Math.max(1, Math.round(displayH * scale));
-    const session = ++renderSeq.current;
     latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
     pumpRender();
-  }, [project, scene, displayW, displayH, videoNudge, playing, mode]);
+  }, [project, scene, displayW, displayH, videoNudge, playing, mode, interacting]);
 
   // Imperative playback loop: reads the current playhead directly from the store and
   // renders frames without React re-renders or overlay DOM work.
@@ -390,7 +472,10 @@ export function CanvasStage() {
       const cur = evaluateCrop(st.project, st.cropCellId, tNow);
       const factor = e.deltaY < 0 ? 1.07 : 0.93;
       const nextZoom = clamp(cur.zoom * factor, 0.2, 4);
-      if (wheelTimerRef.current == null) st.beginTransaction();
+      if (wheelTimerRef.current == null) {
+        st.beginTransaction();
+        setInteracting(true);
+      }
       st.updateCropLive(st.cropCellId, {
         zoom: nextZoom,
         offsetX: cur.offsetX,
@@ -401,6 +486,7 @@ export function CanvasStage() {
       wheelTimerRef.current = window.setTimeout(() => {
         wheelTimerRef.current = null;
         useEditorStore.getState().endTransaction();
+        setInteracting(false);
       }, 350);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -410,6 +496,7 @@ export function CanvasStage() {
         window.clearTimeout(wheelTimerRef.current);
         wheelTimerRef.current = null;
         useEditorStore.getState().endTransaction();
+        setInteracting(false);
       }
     };
   }, [cropCellId]);
@@ -440,23 +527,16 @@ export function CanvasStage() {
     const thX = 6 / Math.max(1, cRect.w);
     const thY = 6 / Math.max(1, cRect.h);
 
-    const onMove = (ev: PointerEvent) => {
-      const dxPx = ev.clientX - startX;
-      const dyPx = ev.clientY - startY;
-      if (!started) {
-        if (Math.abs(dxPx) + Math.abs(dyPx) < 3) return;
-        started = true;
-        useEditorStore.getState().beginTransaction();
-      }
-      const dx = dxPx / Math.max(1, info.canvasRect.w);
-      const dy = dyPx / Math.max(1, info.canvasRect.h);
+    const applyMove = rafThrottle<{ x: number; y: number; alt: boolean }>(({ x, y, alt }) => {
+      const dx = (x - startX) / Math.max(1, info.canvasRect.w);
+      const dy = (y - startY) / Math.max(1, info.canvasRect.h);
       let next: RectNorm = {
         x: startRect.x + dx,
         y: startRect.y + dy,
         w: startRect.w,
         h: startRect.h,
       };
-      if (!ev.altKey) {
+      if (!alt) {
         const snapped = snapMove(next, others, thX, thY);
         next = snapped.rect;
         setGuides(snapped.guides);
@@ -466,14 +546,31 @@ export function CanvasStage() {
       next.x = clamp(next.x, 0, 1 - next.w);
       next.y = clamp(next.y, 0, 1 - next.h);
       useEditorStore.getState().updateCellRectLive(cellId, next);
+    });
+
+    const onMove = (ev: PointerEvent) => {
+      if (!started) {
+        if (Math.abs(ev.clientX - startX) + Math.abs(ev.clientY - startY) < 3) return;
+        started = true;
+        useEditorStore.getState().beginTransaction();
+        setInteracting(true);
+      }
+      applyMove.push({ x: ev.clientX, y: ev.clientY, alt: ev.altKey });
     };
 
     const finish = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
+      if (started) {
+        applyMove.flush();
+      }
+      applyMove.cancel();
       setGuides({ v: [], h: [] });
-      if (started) useEditorStore.getState().endTransaction();
+      if (started) {
+        useEditorStore.getState().endTransaction();
+        setInteracting(false);
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
@@ -517,12 +614,13 @@ export function CanvasStage() {
     const oppVec = rotateVec((-sx * w0px) / 2, (-sy * h0px) / 2);
     const fixedOpp = { x: center0px.x + oppVec.x, y: center0px.y + oppVec.y };
     st.beginTransaction();
+    setInteracting(true);
 
-    const onMove = (ev: PointerEvent) => {
+    const applyResize = rafThrottle<{ x: number; y: number; alt: boolean }>(({ x, y, alt }) => {
       let next: RectNorm;
       if (!rotated) {
-        const dx = (ev.clientX - startX) / Wpx;
-        const dy = (ev.clientY - startY) / Hpx;
+        const dx = (x - startX) / Wpx;
+        const dy = (y - startY) / Hpx;
         next = { ...startRect };
         const right = startRect.x + startRect.w;
         const bottom = startRect.y + startRect.h;
@@ -540,7 +638,7 @@ export function CanvasStage() {
         } else {
           next.h = Math.max(MIN_CELL, Math.min(1 - startRect.y, startRect.h + dy));
         }
-        if (!ev.altKey) {
+        if (!alt) {
           const snapped = snapResize(next, handle, others, thX, thY);
           next = {
             x: clamp(snapped.rect.x, 0, 1 - MIN_CELL),
@@ -556,8 +654,8 @@ export function CanvasStage() {
         }
       } else {
         // Rotated cell: work in canvas pixel space, keeping the opposite corner fixed.
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
+        const dx = x - startX;
+        const dy = y - startY;
         const ldx = dx * cos + dy * sin;
         const ldy = -dx * sin + dy * cos;
         const newWpx = clamp(w0px + sx * ldx, minWpx, Wpx);
@@ -573,14 +671,24 @@ export function CanvasStage() {
         setGuides({ v: [], h: [] });
       }
       useEditorStore.getState().updateCellRectLive(cellId, next);
+    });
+
+    let moved = false;
+    const onMove = (ev: PointerEvent) => {
+      moved = true;
+      applyResize.push({ x: ev.clientX, y: ev.clientY, alt: ev.altKey });
     };
 
     const finish = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
+      if (moved) applyResize.flush();
+      applyResize.cancel();
       setGuides({ v: [], h: [] });
-      useEditorStore.getState().endTransaction();
+      if (moved) useEditorStore.getState().endTransaction();
+      else useEditorStore.getState().cancelTransaction();
+      setInteracting(false);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
@@ -606,20 +714,34 @@ export function CanvasStage() {
     st.beginTransaction();
     let moved = false;
 
-    const onMove = (ev: PointerEvent) => {
-      const angle = (Math.atan2(ev.clientY - cy, ev.clientX - cx) * 180) / Math.PI;
+    const applyRotate = rafThrottle<{ x: number; y: number; shift: boolean }>(({ x, y, shift }) => {
+      const angle = (Math.atan2(y - cy, x - cx) * 180) / Math.PI;
       let next = rot0 + (angle - startAngle);
-      if (ev.shiftKey) next = Math.round(next / 15) * 15;
+      if (shift) next = Math.round(next / 15) * 15;
       else next = Math.round(next * 10) / 10;
-      moved = true;
       useEditorStore.getState().updateCellRotationLive(cellId, next);
+    });
+
+    const onMove = (ev: PointerEvent) => {
+      if (!moved) {
+        moved = true;
+        setInteracting(true);
+      }
+      applyRotate.push({ x: ev.clientX, y: ev.clientY, shift: ev.shiftKey });
     };
     const finish = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
-      if (moved) useEditorStore.getState().endTransaction();
-      else useEditorStore.getState().cancelTransaction();
+      if (moved) {
+        applyRotate.flush();
+        applyRotate.cancel();
+        useEditorStore.getState().endTransaction();
+        setInteracting(false);
+      } else {
+        applyRotate.cancel();
+        useEditorStore.getState().cancelTransaction();
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
@@ -637,14 +759,15 @@ export function CanvasStage() {
     const cellH = Math.max(1, disp.rect.h);
     let lastX = e.clientX;
     let lastY = e.clientY;
+    let moved = false;
     st.beginTransaction();
 
-    const onMove = (ev: PointerEvent) => {
-      const dx = ev.clientX - lastX;
-      const dy = ev.clientY - lastY;
+    const applyPan = rafThrottle<{ x: number; y: number }>(({ x, y }) => {
+      const dx = x - lastX;
+      const dy = y - lastY;
       if (!dx && !dy) return;
-      lastX = ev.clientX;
-      lastY = ev.clientY;
+      lastX = x;
+      lastY = y;
       const cur = useEditorStore.getState();
       const tNow = cur.mode === 'motion' ? cur.playhead : 0;
       const crop = evaluateCrop(cur.project, cellId, tNow);
@@ -654,12 +777,28 @@ export function CanvasStage() {
         offsetY: crop.offsetY + dy / cellH,
         mode: crop.mode ?? 'cover',
       });
+    });
+
+    const onMove = (ev: PointerEvent) => {
+      if (!moved) {
+        moved = true;
+        setInteracting(true);
+      }
+      applyPan.push({ x: ev.clientX, y: ev.clientY });
     };
     const finish = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', finish);
       window.removeEventListener('pointercancel', finish);
-      useEditorStore.getState().endTransaction();
+      if (moved) {
+        applyPan.flush();
+        applyPan.cancel();
+        useEditorStore.getState().endTransaction();
+        setInteracting(false);
+      } else {
+        applyPan.cancel();
+        useEditorStore.getState().cancelTransaction();
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', finish);
@@ -862,7 +1001,14 @@ export function CanvasStage() {
       >
         <canvas ref={canvasRef} className="stage-canvas" style={{ width: '100%', height: '100%' }} />
 
-        <div className={`stage-overlay${playing ? ' is-hidden' : ''}`} aria-hidden={playing}>
+        <div
+          className={`stage-overlay${playing ? ' is-hidden' : ''}`}
+          aria-hidden={playing}
+          data-canvas-x={canvasRect.x}
+          data-canvas-y={canvasRect.y}
+          data-canvas-w={canvasRect.w}
+          data-canvas-h={canvasRect.h}
+        >
           {!playing && Math.abs(scene.canvasAspect - frameAspect) > 0.015 && (
             <div
               className="canvas-bounds"

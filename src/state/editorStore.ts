@@ -121,7 +121,13 @@ interface EditorState {
 
   // Media
   importMedia: (files: File[]) => Promise<{ assets: MediaAsset[]; failed: string[] }>;
-  autoPlaceMedia: (mediaIds: string[], targetCellId?: string | null, point?: { x: number; y: number } | null) => void;
+  autoPlaceMedia: (
+    mediaIds: string[],
+    targetCellId?: string | null,
+    point?: { x: number; y: number } | null,
+    opts?: { appendIfFull?: boolean },
+  ) => void;
+  appendMediaFiles: (mediaIds: string[]) => void;
   autoLayoutWithMedia: (mediaIds: string[]) => void;
   addCellWithMedia: (mediaId: string, point?: { x: number; y: number } | null) => void;
   replaceCellMedia: (cellId: string, mediaId: string | null) => void;
@@ -641,7 +647,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       return { assets, failed };
     },
 
-    autoPlaceMedia: (mediaIds, targetCellId = null, point = null) => {
+    autoPlaceMedia: (mediaIds, targetCellId = null, point = null, opts = {}) => {
       const ids = [...mediaIds];
       if (ids.length === 0) return;
       const s = get();
@@ -661,13 +667,85 @@ export const useEditorStore = create<EditorState>((set, get) => {
         if (first) get().addCellWithMedia(first, point);
       }
 
+      const leftovers: string[] = [];
       for (const mediaId of ids) {
         const cur = get();
         const sc = evaluateScene(cur.project, cur.mode === 'motion' ? clamp(cur.playhead, 0, cur.project.duration) : 0);
         const empty = sc.cells.find((c) => !cur.project.cells[c.cellId]?.mediaId);
-        if (!empty) break;
+        if (!empty) {
+          leftovers.push(mediaId);
+          continue;
+        }
         get().replaceCellMedia(empty.cellId, mediaId);
       }
+      if (opts.appendIfFull && leftovers.length > 0) {
+        get().appendMediaFiles(leftovers);
+      }
+    },
+
+    appendMediaFiles: (mediaIds) => {
+      if (mediaIds.length === 0) return;
+      const s = get();
+      const t = s.mode === 'motion' ? clamp(s.playhead, 0, s.project.duration) : 0;
+      commitWithHistory((p) => {
+        const m = materializeAt(p, t);
+        let q = m.project;
+        let key = m.key;
+        let cells = [...key.cells];
+        const metas = { ...q.cells };
+        const mediaKeys = { ...q.mediaKeys };
+        const remaining = [...mediaIds];
+
+        // 1. Fill existing empty placeholders first.
+        for (const cell of cells) {
+          if (remaining.length === 0) break;
+          const meta = metas[cell.cellId];
+          if (!meta || !meta.mediaId) {
+            const mid = remaining.shift() as string;
+            metas[cell.cellId] = { ...(meta ?? makeCellMeta(cell.cellId)), mediaId: mid, crop: { ...DEFAULT_CROP } };
+            delete mediaKeys[cell.cellId];
+          }
+        }
+
+        if (remaining.length > 0) {
+          const aspect = key.canvasAspect;
+          if (cells.length === 0) {
+            // No cells at all — start a preset layout for the new media.
+            const generated = generateLayout(q.presetId, remaining.length, aspect);
+            cells = generated.map((c) => ({ ...c, opacity: 1 }));
+            for (let i = 0; i < cells.length; i += 1) {
+              const id = cells[i].cellId;
+              metas[id] = makeCellMeta(id, remaining[i] ?? null);
+              delete mediaKeys[id];
+            }
+            q = { ...q, layoutManual: false };
+          } else if (!q.layoutManual) {
+            // Preset-driven layout: reflow for the larger count and assign the new slots.
+            const existingCount = cells.length;
+            const total = existingCount + remaining.length;
+            const generated = regenerateCells(q.presetId, total, aspect, cells);
+            for (let i = existingCount; i < total; i += 1) {
+              const id = generated[i].cellId;
+              metas[id] = makeCellMeta(id, remaining[i - existingCount] ?? null);
+              delete mediaKeys[id];
+            }
+            cells = generated;
+          } else {
+            // Manual layout: split cells using the layout engine and drop media in.
+            for (const mid of remaining) {
+              const newId = uid('cell');
+              const selected = get().selectedCellIds.find((id) => cells.some((c) => c.cellId === id));
+              cells = addCellToLayout(cells, newId, selected, aspect);
+              metas[newId] = makeCellMeta(newId, mid);
+            }
+          }
+        }
+
+        q = { ...q, cells: metas, mediaKeys };
+        q = replaceKey(q, { ...key, cells });
+        q = ensureCellMetas(q, cells);
+        return pruneUnusedCellData(q);
+      });
     },
 
     autoLayoutWithMedia: (mediaIds) => {
