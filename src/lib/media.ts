@@ -257,6 +257,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
             width: v.width,
             height: v.height,
             duration: v.duration,
+            mime: v.blob.type || entry.file.type || undefined,
           },
           stillBlob: v.blob,
         });
@@ -280,6 +281,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
             url: still.url,
             width: still.width,
             height: still.height,
+            mime: still.stillBlob.type || entry.file.type || undefined,
             live: { videoUrl: motion.url, duration: motion.duration, source: 'ios' },
           },
           stillBlob: still.stillBlob,
@@ -319,6 +321,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
                   url: still.url,
                   width: still.width,
                   height: still.height,
+                  mime: still.stillBlob.type || 'image/jpeg',
                   live: { videoUrl: motion.url, duration: motion.duration, source: 'android' },
                 },
                 stillBlob: still.stillBlob,
@@ -353,6 +356,7 @@ async function tryStillOnly(file: File, items: PreparedMedia[]): Promise<boolean
         url: still.url,
         width: still.width,
         height: still.height,
+        mime: still.stillBlob.type || file.type || undefined,
       },
       stillBlob: still.stillBlob,
     });

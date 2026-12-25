@@ -21,6 +21,7 @@ import { useEditorStore } from '../state/editorStore';
 import { useT } from '../i18n';
 import { clamp, getCanvasRect } from '../lib/geometry';
 import { importAndPlaceFiles } from '../lib/importFlow';
+import { isGifAsset } from '../lib/gif';
 
 function rafThrottle<T>(fn: (arg: T) => void) {
   let raf: number | null = null;
@@ -219,6 +220,7 @@ export function CanvasStage() {
   const renderSeq = useRef(0);
   const activeJobRef = useRef(false);
   const latestJobRef = useRef<(() => Promise<void>) | null>(null);
+  const previewRenderRef = useRef<(() => void) | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pendingCellRef = useRef<string | null>(null);
   const wheelTimerRef = useRef<number | null>(null);
@@ -247,6 +249,16 @@ export function CanvasStage() {
         const meta = project.cells[c.cellId];
         const asset = meta?.mediaId ? project.media.find((m) => m.id === meta.mediaId) : null;
         return asset?.kind === 'video' || !!asset?.live;
+      }),
+    [scene.cells, project.cells, project.media],
+  );
+
+  const hasGifCells = useMemo(
+    () =>
+      scene.cells.some((c) => {
+        const meta = project.cells[c.cellId];
+        const asset = meta?.mediaId ? project.media.find((m) => m.id === meta.mediaId) : null;
+        return !!asset && isGifAsset(asset);
       }),
     [scene.cells, project.cells, project.media],
   );
@@ -312,8 +324,13 @@ export function CanvasStage() {
       dragDepthRef.current = 0;
       setDragOver(false);
     };
+    const start = () => setDragOver(true);
+    window.addEventListener('collagen:external-drag-start', start);
     window.addEventListener('collagen:external-drag-end', reset);
-    return () => window.removeEventListener('collagen:external-drag-end', reset);
+    return () => {
+      window.removeEventListener('collagen:external-drag-start', start);
+      window.removeEventListener('collagen:external-drag-end', reset);
+    };
   }, []);
 
   // Dismiss the cell context menu on outside click / Escape.
@@ -427,7 +444,33 @@ export function CanvasStage() {
     const bh = Math.max(1, Math.round(displayH * scale));
     latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
     pumpRender();
+    // Imperative re-render hook for animated GIFs: advances frames at ~30 fps
+    // without triggering React re-renders of the whole stage.
+    previewRenderRef.current = () => {
+      latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
+      pumpRender();
+    };
+    return () => {
+      previewRenderRef.current = null;
+    };
   }, [project, scene, displayW, displayH, videoNudge, playing, mode, interacting]);
+
+  // While the canvas contains GIF cells (still mode or paused Motion), keep re-rendering
+  // so their frames animate in real time. During Motion playback the playback loop does it.
+  useEffect(() => {
+    if (!hasGifCells || (playing && mode === 'motion')) return;
+    let raf = 0;
+    let last = 0;
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (now - last < 33) return;
+      last = now;
+      previewRenderRef.current?.();
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [hasGifCells, playing, mode]);
 
   // Imperative playback loop: reads the current playhead directly from the store and
   // renders frames without React re-renders or overlay DOM work.

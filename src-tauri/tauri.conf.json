@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Коллаген",
         "width": 1440,
         "height": 900,
@@ -20,9 +21,9 @@
         "minHeight": 700,
         "resizable": true,
         "decorations": false,
+        "transparent": true,
         "center": true,
-        "dragDropEnabled": false,
-        "backgroundColor": "#111112"
+        "dragDropEnabled": true
       }
     ],
     "security": {

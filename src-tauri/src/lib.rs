@@ -548,9 +548,146 @@ fn get_system_info() -> SystemInfo {
     }
 }
 
+/// Максимальный размер файла, который можно перетащить в окно (защита от переполнения памяти).
+const MAX_DROPPED_FILE_BYTES: u64 = 320 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+struct DroppedFileData {
+    name: String,
+    base64: String,
+}
+
+#[derive(serde::Serialize)]
+struct DroppedFilesResult {
+    files: Vec<DroppedFileData>,
+    failed: Vec<String>,
+}
+
+/// Читает файлы, перетащенные из проводника в окно (нативные события Tauri).
+///
+/// Возвращает содержимое в base64 и имя файла; неподдерживаемые/слишком большие
+/// файлы попадают в `failed` и показываются пользователю как ошибка импорта.
+#[tauri::command]
+fn read_dropped_files(paths: Vec<String>) -> Result<DroppedFilesResult, String> {
+    let mut files = Vec::new();
+    let mut failed = Vec::new();
+    for raw in paths {
+        let path = PathBuf::from(&raw);
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw.clone());
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_DROPPED_FILE_BYTES => {
+                match fs::read(&path) {
+                    Ok(bytes) => files.push(DroppedFileData {
+                        name,
+                        base64: BASE64.encode(bytes),
+                    }),
+                    Err(_) => failed.push(name),
+                }
+            }
+            _ => failed.push(name),
+        }
+    }
+    Ok(DroppedFilesResult { files, failed })
+}
+
+/// Разрешённые адреса для навигации webview: только само приложение.
+///
+/// Защищает от перехода на `file://` (например, при случайном drop файла) и на
+/// внешние сайты — приложение не должно «уезжать» из своего интерфейса.
+fn is_allowed_navigation(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "tauri" | "about" => true,
+        "http" | "https" => matches!(
+            url.host_str(),
+            Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1")
+        ),
+        _ => false,
+    }
+}
+
+/// WebKitGTK 2.54 (Skia-композитор) умеет перерисовывать только «повреждённые»
+/// области кадра, из-за чего прозрачное окно на KDE/GNOME периодически становится
+/// полностью прозрачным после наведения мыши. Отключаем эту оптимизацию через
+/// WebKitSettings (API есть с WebKitGTK 2.42; символы ищем динамически, чтобы
+/// приложение запускалось и на старых версиях).
+#[cfg(target_os = "linux")]
+mod webkit_damage {
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    const DAMAGE_COMPOSITING: &str = "UseDamagingInformationForCompositing";
+
+    type AllFeatures = unsafe extern "C" fn() -> *mut c_void;
+    type ListLength = unsafe extern "C" fn(*mut c_void) -> usize;
+    type ListGet = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
+    type ListUnref = unsafe extern "C" fn(*mut c_void);
+    type Identifier = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+    type SetEnabled = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
+
+    unsafe fn symbol<T>(name: &CStr) -> Option<T> {
+        let address = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+        if address.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy(&address))
+        }
+    }
+
+    /// Отключает фичу `identifier` у настроек WebKitGTK. Безопасно вызывать на старых версиях.
+    unsafe fn disable(settings: *mut c_void, identifier: &str) {
+        let (Some(all), Some(length), Some(get), Some(unref), Some(id), Some(set)) = (
+            symbol::<AllFeatures>(c"webkit_settings_get_all_features"),
+            symbol::<ListLength>(c"webkit_feature_list_get_length"),
+            symbol::<ListGet>(c"webkit_feature_list_get"),
+            symbol::<ListUnref>(c"webkit_feature_list_unref"),
+            symbol::<Identifier>(c"webkit_feature_get_identifier"),
+            symbol::<SetEnabled>(c"webkit_settings_set_feature_enabled"),
+        ) else {
+            return;
+        };
+        let list = all();
+        if list.is_null() {
+            return;
+        }
+        let found = (0..length(list)).map(|i| get(list, i)).find(|feature| {
+            let name = id(*feature);
+            !name.is_null() && CStr::from_ptr(name).to_bytes() == identifier.as_bytes()
+        });
+        if let Some(feature) = found {
+            set(settings, feature, 0);
+        }
+        unref(list);
+    }
+
+    /// Настраивает webview: полная перерисовка каждого кадра вместо «только повреждённых» участков.
+    pub fn configure<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+        let _ = window.with_webview(|platform| {
+            use webkit2gtk::{glib::object::ObjectType, WebViewExt};
+            if let Some(settings) = platform.inner().settings() {
+                // SAFETY: настройки живы на GTK-потоке, которому принадлежит webview.
+                unsafe {
+                    disable(settings.as_ptr().cast(), DAMAGE_COMPOSITING);
+                }
+            }
+        });
+    }
+}
+
 /// Точка входа приложения.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // WebKitGTK + проприетарный NVIDIA на Wayland: без этого возможен
+    // `Gdk-Message: Error 71` и пустое/прозрачное окно. Переменная читается GTK/WebKit
+    // при инициализации, поэтому выставляем её до старта Tauri.
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
+            std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -562,8 +699,54 @@ pub fn run() {
             video_finish,
             video_finish_base64,
             video_cancel,
-            get_system_info
+            get_system_info,
+            read_dropped_files
         ])
+        .setup(|app| {
+            let mut config = app
+                .config()
+                .app
+                .windows
+                .first()
+                .cloned()
+                .ok_or("в конфигурации нет окна main")?;
+            // Прозрачное окно (и скруглённые углы) работает только на нативном Wayland.
+            // На X11/XWayland с WebKitGTK 2.54 прозрачность даёт невидимое окно, поэтому
+            // там создаём обычное непрозрачное окно без CSS-скругления.
+            let backend = std::env::var("GDK_BACKEND").unwrap_or_default();
+            let wayland_backend = if backend.trim().is_empty() {
+                std::env::var_os("WAYLAND_DISPLAY").is_some()
+            } else {
+                backend
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("wayland"))
+            };
+            let use_transparent = wayland_backend
+                && std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && std::env::var_os("KOLLAGEN_OPAQUE_WINDOW").is_none();
+            config.transparent = use_transparent;
+
+            let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .on_navigation(|url| {
+                    let allowed = is_allowed_navigation(url);
+                    if !allowed {
+                        eprintln!("[collagen] заблокирован переход на {url}");
+                    }
+                    allowed
+                });
+            if use_transparent {
+                builder = builder.initialization_script("window.__COLLAGEN_TRANSPARENT__ = true;");
+            } else {
+                builder = builder.background_color(tauri::window::Color(17, 17, 18, 255));
+            }
+            let window = builder.build()?;
+            #[cfg(target_os = "linux")]
+            if use_transparent {
+                webkit_damage::configure(&window);
+            }
+            let _ = window.set_focus();
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("ошибка при запуске приложения «Коллаген»");
 }
@@ -653,5 +836,24 @@ mod tests {
         let info = get_system_info();
         assert!(!info.platform.is_empty());
         assert!(!info.arch.is_empty());
+    }
+
+    #[test]
+    fn reads_dropped_files_and_reports_missing() {
+        let unique = format!("collagen-drop-test-{}.txt", std::process::id());
+        let file_path = std::env::temp_dir().join(&unique);
+        fs::write(&file_path, b"drop-me").unwrap();
+
+        let result = read_dropped_files(vec![
+            file_path.to_string_lossy().into_owned(),
+            "/definitely/missing/collagen-file.png".to_string(),
+        ])
+        .unwrap();
+        let _ = fs::remove_file(&file_path);
+
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].name, unique);
+        assert_eq!(decode_base64(&result.files[0].base64).unwrap(), b"drop-me");
+        assert_eq!(result.failed, vec!["collagen-file.png".to_string()]);
     }
 }

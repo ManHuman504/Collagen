@@ -25,6 +25,7 @@
  */
 import { BUILTIN_SHAPE_PATHS } from '../domain';
 import type { MediaAsset, Project, SceneCell, SceneFrame, ShapeSpec } from '../domain/types';
+import { decodeGif, gifFrameIndexAt, isGifAsset, type GifAnimation } from '../lib/gif';
 
 export interface RenderOptions {
   preview?: boolean;
@@ -33,6 +34,11 @@ export interface RenderOptions {
    * играют через video.play() с loop и синхронизируются с временем сцены без seek на каждый кадр.
    */
   playing?: boolean;
+  /**
+   * Момент времени (мс) для кадров анимированных GIF. По умолчанию:
+   * экспорт — время сцены (детерминированно), превью — системные часы (анимация в реальном времени).
+   */
+  gifTimeMs?: number;
 }
 
 type ViewBox = [number, number, number, number];
@@ -140,10 +146,62 @@ interface VideoEntry {
   lastSyncToken: number;
 }
 
-type MediaEntry = ImageEntry | VideoEntry;
+interface GifEntry {
+  kind: 'gif';
+  animation: GifAnimation | null;
+  settled: boolean;
+  ok: boolean;
+  promise: Promise<boolean>;
+}
+
+type MediaEntry = ImageEntry | VideoEntry | GifEntry;
 
 const imageCache = new Map<string, ImageEntry>();
 const videoCache = new Map<string, VideoEntry>();
+const gifCache = new Map<string, GifEntry>();
+
+/**
+ * Загружает и декодирует GIF (кадры в памяти). Для обычного статичного GIF
+ * получится один кадр — он рисуется так же, как картинка.
+ */
+function getGifEntry(url: string): GifEntry {
+  const cached = gifCache.get(url);
+  if (cached) return cached;
+  const entry: GifEntry = {
+    kind: 'gif',
+    animation: null,
+    settled: false,
+    ok: false,
+    promise: Promise.resolve(false),
+  };
+  entry.promise = (async () => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`gif fetch failed: ${res.status}`);
+      const buffer = await res.arrayBuffer();
+      const animation = decodeGif(buffer);
+      entry.animation = animation;
+      entry.ok = !!animation && animation.frames.length > 0;
+    } catch {
+      entry.animation = null;
+      entry.ok = false;
+    } finally {
+      entry.settled = true;
+    }
+    return entry.ok;
+  })();
+  gifCache.set(url, entry);
+  return entry;
+}
+
+async function waitGifReady(entry: GifEntry): Promise<GifAnimation | null> {
+  if (!entry.settled) await withTimeout(entry.promise, IMAGE_WAIT_TIMEOUT_MS, false);
+  return entry.ok ? entry.animation : null;
+}
+
+function dropGifEntry(url: string): void {
+  gifCache.delete(url);
+}
 
 function getImageEntry(url: string): ImageEntry {
   const cached = imageCache.get(url);
@@ -326,6 +384,7 @@ function dropVideoEntry(url: string, entry: VideoEntry): void {
 export function clearMediaCache(): void {
   for (const [url, entry] of [...imageCache]) dropImageEntry(url, entry);
   for (const [url, entry] of [...videoCache]) dropVideoEntry(url, entry);
+  for (const [url] of [...gifCache]) dropGifEntry(url);
 }
 
 /**
@@ -339,6 +398,9 @@ function pruneMediaCache(activeUrls: Set<string>): void {
   }
   for (const [url, entry] of [...videoCache]) {
     if (!activeUrls.has(url)) dropVideoEntry(url, entry);
+  }
+  for (const [url] of [...gifCache]) {
+    if (!activeUrls.has(url)) dropGifEntry(url);
   }
 }
 
@@ -1143,6 +1205,14 @@ export async function renderScene(
     opts.playing === true ? 'playing' : opts.preview === true ? 'preview' : 'export';
   const playbackToken = mode === 'playing' ? ++playbackTokenSeq : 0;
   const sceneTime = isFiniteNumber(scene.time) ? scene.time : 0;
+  // В экспорте GIF синхронизирован со временем сцены, в превью — с реальными часами.
+  const gifTimeMs = isFiniteNumber(opts.gifTimeMs)
+    ? opts.gifTimeMs
+    : mode === 'export'
+      ? sceneTime * 1000
+      : typeof performance !== 'undefined'
+        ? performance.now()
+        : Date.now();
 
   const W = Math.max(0, isFiniteNumber(width) ? width : 0);
   const H = Math.max(0, isFiniteNumber(height) ? height : 0);
@@ -1245,6 +1315,10 @@ export async function renderScene(
       let durationHint: number | undefined;
       if (asset.kind === 'video') {
         entry = getVideoEntry(asset.url);
+      } else if (isGifAsset(asset)) {
+        // Анимированный GIF: WebKitGTK не проигрывает его через drawImage(<img>),
+        // поэтому кадры декодируются заранее и выбираются по времени в item-отрисовке.
+        entry = getGifEntry(asset.url);
       } else if (isLiveMotion && live) {
         entry = getVideoEntry(live.videoUrl);
         durationHint = isFiniteNumber(live.duration) && live.duration > 0 ? live.duration : undefined;
@@ -1287,6 +1361,14 @@ export async function renderScene(
             source = entry.img;
             srcW = entry.img.naturalWidth;
             srcH = entry.img.naturalHeight;
+          }
+        } else if (entry.kind === 'gif') {
+          const animation = await waitGifReady(entry);
+          if (animation) {
+            const frameIndex = gifFrameIndexAt(animation, gifTimeMs);
+            source = animation.frames[frameIndex] ?? animation.frames[0] ?? null;
+            srcW = animation.width;
+            srcH = animation.height;
           }
         } else {
           const frame = await acquireVideoFrame(entry, sceneTime, {

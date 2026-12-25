@@ -426,14 +426,15 @@ describe('generateLayout', () => {
             6,
           );
         } else if (preset.id === 'tiles') {
-          // Centred block: symmetric air on both axes, touching the inner rect on the tight axis.
+          // Centred tile block: symmetric air on both axes, and real air around the block
+          // (so tiles never coincides with the full-bleed grid preset).
           const airLeft = minX - expected.x;
           const airRight = expected.x + expected.w - maxX;
           const airTop = minY - expected.y;
           const airBottom = expected.y + expected.h - maxY;
           expect(airLeft, `${tag} tiles air x`).toBeCloseTo(airRight, 6);
           expect(airTop, `${tag} tiles air y`).toBeCloseTo(airBottom, 6);
-          expect(Math.min(airLeft, airTop), `${tag} tiles touches tight axis`).toBeLessThan(1e-6);
+          expect(Math.min(airLeft, airTop), `${tag} tiles block inset`).toBeGreaterThan(1e-6);
         } else {
           // Every other preset reaches all four edges of the inner rect.
           expect(minX, `${tag} minX`).toBeCloseTo(expected.x, 6);
@@ -555,8 +556,8 @@ describe('generateLayout', () => {
   });
 
   it('gives each preset a noticeably different composition', () => {
-    // n=9 on a square canvas is the one inherent coincidence: an exact 3x3 grid of
-    // squares (tiles) is the same as grid's 3x3 layout, so it is checked separately.
+    // Even on a square canvas with a "round" count, tiles is an inset block while
+    // grid fills the whole inner rect, so every pair of presets stays visually distinct.
     for (const aspect of [0.5625, 1, 1.78, 2.333]) {
       for (const count of [5, 7, 12]) {
         const signatures = CELL_PRESETS.map((id) => geometrySignature(generateLayout(id, count, aspect)));
@@ -565,10 +566,11 @@ describe('generateLayout', () => {
         );
       }
     }
-    // grid vs tiles coincide only when equal squares exactly tile the inner rect
-    expect(geometrySignature(generateLayout('tiles', 9, 1))).toBe(
-      geometrySignature(generateLayout('grid', 9, 1)),
-    );
+    for (const count of [4, 9]) {
+      expect(geometrySignature(generateLayout('tiles', count, 1))).not.toBe(
+        geometrySignature(generateLayout('grid', count, 1)),
+      );
+    }
     expect(geometrySignature(generateLayout('tiles', 12, 1))).not.toBe(
       geometrySignature(generateLayout('grid', 12, 1)),
     );
@@ -711,20 +713,20 @@ describe('generateLayout', () => {
         expect(top, `tiles block centred n=${n} a=${aspect}`).toBeCloseTo(1 - bottom, 6);
       }
     }
-    // squares are as large as possible: a 10-tile layout fills the tight dimension
+    // squares are as large as possible inside the inset tile block (90% of the inner rect):
+    // some row or column arrangement reaches the tight limit of that block.
     for (const aspect of [0.5625, 1, 1.78]) {
       const { W, H } = dimsOf(aspect);
       const inner = innerRect(aspect);
       const cells = generateLayout('tiles', 10, aspect);
       const side = cells[0]!.w * W;
-      const fullW = inner.w * W;
-      const fullH = inner.h * H;
-      // some row or column arrangement reaches the tight limit
+      const blockW = inner.w * W * 0.9;
+      const blockH = inner.h * H * 0.9;
       const fillW = (n: number): number => n * side + (n - 1) * 0.016;
       const cols = new Set(cells.map((c) => c.x.toFixed(6))).size;
       const rows = new Set(cells.map((c) => c.y.toFixed(6))).size;
       expect(
-        Math.abs(fillW(cols) - fullW) < 1e-6 || Math.abs(fillW(rows) - fullH) < 1e-6,
+        Math.abs(fillW(cols) - blockW) < 1e-6 || Math.abs(fillW(rows) - blockH) < 1e-6,
         `tiles n=10 a=${aspect} maximal squares`,
       ).toBe(true);
     }

@@ -9,13 +9,32 @@ import { useEditorStore } from './state/editorStore';
 
 // Needed before React mounts: without this WebKit may navigate to a dropped file and show it full-screen.
 if (typeof window !== 'undefined') {
-  const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+  const isInternalDrag = (e: DragEvent) =>
+    Array.from(e.dataTransfer?.types || []).includes('application/x-collagen-media');
+  const isFileDrag = (e: DragEvent) => {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    const types = Array.from(dt.types || []);
+    return types.includes('Files') || types.includes('text/uri-list') || (dt.files?.length ?? 0) > 0;
+  };
   window.addEventListener('dragover', (e) => {
-    if (isFileDrag(e)) e.preventDefault();
+    if (!isInternalDrag(e) && isFileDrag(e)) e.preventDefault();
   }, true);
   window.addEventListener('drop', (e) => {
-    if (isFileDrag(e)) e.preventDefault();
+    if (!isInternalDrag(e) && isFileDrag(e)) e.preventDefault();
   }, true);
+  try {
+    if ('__TAURI_INTERNALS__' in window) {
+      document.documentElement.classList.add('is-tauri');
+      // Флаг ставит Rust-бэкенд, когда окно создано прозрачным (нативный Wayland):
+      // только тогда включаем скруглённые углы и прозрачный фон.
+      if ((window as unknown as { __COLLAGEN_TRANSPARENT__?: boolean }).__COLLAGEN_TRANSPARENT__ === true) {
+        document.documentElement.classList.add('is-transparent');
+      }
+    }
+  } catch {
+    /* ignore */
+  }
 }
 
 async function boot() {

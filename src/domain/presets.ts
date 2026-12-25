@@ -600,16 +600,27 @@ function columnsBoxes(ctx: Ctx, n: number): Box[] {
 // Preset: tiles — equal pixel-space squares, centred block, centred last row
 // ---------------------------------------------------------------------------
 
+/** Какую долю внутреннего прямоугольника занимает блок плиток (n > 1): воздух по всем краям. */
+const TILE_BLOCK_SCALE = 0.9;
+
 function tilesBoxes(ctx: Ctx, n: number): Box[] {
   const { R, gap } = ctx;
   if (n <= 0) return [];
-  const geomAspect = R.w / R.h;
+  // Сетка (grid) заполняет весь внутренний прямоугольник. Плитка — это отдельный
+  // центрированный блок равных квадратов с воздухом по периметру, чтобы даже на
+  // квадратном холсте и «ровных» количествах (4, 9) она не совпадала с сеткой.
+  const scale = n > 1 ? TILE_BLOCK_SCALE : 1;
+  const areaW = R.w * scale;
+  const areaH = R.h * scale;
+  const areaX = R.x + (R.w - areaW) / 2;
+  const areaY = R.y + (R.h - areaH) / 2;
+  const geomAspect = areaW / areaH;
   let best: { cols: number; rows: number; s: number; g: number } | null = null;
   for (let cols = 1; cols <= n; cols++) {
     const rows = Math.ceil(n / cols);
     // Equal gaps in both directions; shrink only for absurdly large counts.
-    const g = Math.min(gap, R.w / (2 * cols), R.h / (2 * rows));
-    const s = Math.min((R.w - g * (cols - 1)) / cols, (R.h - g * (rows - 1)) / rows);
+    const g = Math.min(gap, areaW / (2 * cols), areaH / (2 * rows));
+    const s = Math.min((areaW - g * (cols - 1)) / cols, (areaH - g * (rows - 1)) / rows);
     if (s <= 0) continue;
     if (!best) {
       best = { cols, rows, s, g };
@@ -626,12 +637,12 @@ function tilesBoxes(ctx: Ctx, n: number): Box[] {
   if (!best) return [R];
   const { cols, rows, s, g } = best;
   const blockH = rows * s + (rows - 1) * g;
-  const y0 = R.y + (R.h - blockH) / 2;
+  const y0 = areaY + (areaH - blockH) / 2;
   const out: Box[] = [];
   for (let r = 0; r < rows; r++) {
     const inRow = Math.min(cols, n - r * cols);
     const rowW = inRow * s + (inRow - 1) * g;
-    const rx = R.x + (R.w - rowW) / 2; // every row is centred; so is the last partial one
+    const rx = areaX + (areaW - rowW) / 2; // every row is centred; so is the last partial one
     for (let c = 0; c < inRow; c++) {
       out.push({ x: rx + c * (s + g), y: y0 + r * (s + g), w: s, h: s });
     }

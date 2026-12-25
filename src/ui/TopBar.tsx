@@ -82,7 +82,10 @@ export function TopBar() {
         const sync = async () => {
           try {
             const m = await win.isMaximized();
-            if (!disposed) setMaximized(m);
+            if (!disposed) {
+              setMaximized(m);
+              document.documentElement.dataset.windowMaximized = m ? 'true' : 'false';
+            }
           } catch {
             /* ignore */
           }

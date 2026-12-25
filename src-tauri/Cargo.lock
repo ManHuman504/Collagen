@@ -434,12 +434,14 @@ name = "collagen"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "libc",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "webkit2gtk",
 ]
 
 [[package]]

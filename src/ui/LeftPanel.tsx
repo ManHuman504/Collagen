@@ -252,8 +252,13 @@ function MediaPanel() {
 
   useEffect(() => {
     const reset = () => setDragOver(false);
+    const start = () => setDragOver(true);
+    window.addEventListener('collagen:external-drag-start', start);
     window.addEventListener('collagen:external-drag-end', reset);
-    return () => window.removeEventListener('collagen:external-drag-end', reset);
+    return () => {
+      window.removeEventListener('collagen:external-drag-start', start);
+      window.removeEventListener('collagen:external-drag-end', reset);
+    };
   }, []);
 
   useEffect(() => {

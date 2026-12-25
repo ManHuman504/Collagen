@@ -28,6 +28,8 @@ export interface MediaAsset {
   height: number;
   /** Seconds, videos only. */
   duration?: number;
+  /** MIME-тип исходного файла (например, image/gif), если известен. */
+  mime?: string;
   /**
    * Present for Live Photos / Motion Photos.
    * `kind` stays 'image' and `url` points to the still frame; the motion clip lives here.

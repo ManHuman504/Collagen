@@ -199,75 +199,291 @@ function AutosaveBridge() {
   return null;
 }
 
-/** Handles OS file drops anywhere in the window and stops WebKit from navigating to the file. */
+function isTauriRuntime(): boolean {
+  try {
+    return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  } catch {
+    return false;
+  }
+}
+
+const DROP_MIME_BY_EXT: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  webm: 'video/webm',
+  mov: 'video/quicktime',
+  ogv: 'video/ogg',
+};
+
+function mimeFromFileName(name: string): string {
+  const ext = name.toLowerCase().split('.').pop() || '';
+  return DROP_MIME_BY_EXT[ext] || '';
+}
+
+async function fileFromBase64(name: string, base64: string): Promise<File> {
+  const type = mimeFromFileName(name);
+  try {
+    const res = await fetch(`data:application/octet-stream;base64,${base64}`);
+    const blob = await res.blob();
+    return new File([blob], name, { type });
+  } catch {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new File([bytes], name, { type });
+  }
+}
+
+/** Determines where a drop at window coordinates should land (cell, canvas point or import only). */
+function resolveDropTarget(clientX: number, clientY: number): {
+  cellId: string | null;
+  point: { x: number; y: number } | null;
+} {
+  const stack =
+    typeof document.elementsFromPoint === 'function'
+      ? document.elementsFromPoint(clientX, clientY)
+      : [document.elementFromPoint(clientX, clientY)];
+  const cellEl = stack
+    .map((n) => (n as HTMLElement | null)?.closest?.('[data-cell-id]') as HTMLElement | null)
+    .find((el): el is HTMLElement => !!el);
+  const targetCellId = cellEl?.getAttribute('data-cell-id') ?? null;
+  const el = stack[0] as HTMLElement | null;
+  const inStage = !!el?.closest('.stage-body') || !!cellEl;
+
+  let point: { x: number; y: number } | null = null;
+  if (inStage && !targetCellId) {
+    const frame = document.querySelector('.stage-frame') as HTMLElement | null;
+    const overlay = document.querySelector('.stage-overlay') as HTMLElement | null;
+    const ds = overlay?.dataset;
+    if (frame && ds && ds.canvasW && ds.canvasH) {
+      const fr = frame.getBoundingClientRect();
+      const cx = parseFloat(ds.canvasX || '0');
+      const cy = parseFloat(ds.canvasY || '0');
+      const w = parseFloat(ds.canvasW);
+      const h = parseFloat(ds.canvasH);
+      if (w > 0.5 && h > 0.5) {
+        point = {
+          x: Math.max(0, Math.min(1, (clientX - fr.left - cx) / w)),
+          y: Math.max(0, Math.min(1, (clientY - fr.top - cy) / h)),
+        };
+      }
+    }
+    if (!point) point = { x: 0.5, y: 0.5 };
+  }
+  return { cellId: targetCellId, point: targetCellId ? null : point };
+}
+
+/** Places already-created files at the given window point. */
+function placeDroppedFiles(files: File[], clientX: number, clientY: number) {
+  if (files.length === 0) return;
+  useEditorStore.getState().setPlaying(false);
+  const { cellId, point } = resolveDropTarget(clientX, clientY);
+  void importAndPlaceFiles(files, cellId, point, { appendIfFull: true }).then(() => {
+    if (cellId) useEditorStore.getState().selectCell(cellId);
+  });
+}
+
+/** Native window position → client (CSS px) coordinates. Linux/GTK already reports logical pixels. */
+function nativeDropClientPoint(position: { x: number; y: number }): { x: number; y: number } {
+  let x = position.x;
+  let y = position.y;
+  const w = window.innerWidth || 1;
+  const h = window.innerHeight || 1;
+  if (x > w || y > h) {
+    const scale = window.devicePixelRatio || 1;
+    if (scale > 1) {
+      x /= scale;
+      y /= scale;
+    }
+  }
+  return {
+    x: Math.max(0, Math.min(w - 1, x)),
+    y: Math.max(0, Math.min(h - 1, y)),
+  };
+}
+
+function showDropFailure(names: string[]) {
+  const list = names.slice(0, 3).join(', ') + (names.length > 3 ? '…' : '');
+  useEditorStore.getState().showToast(translateNow('media.importFailed', { names: list }), 'error');
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
+
+/**
+ * Один и тот же drop может прийти и нативным событием Tauri, и DOM-событием WebKit.
+ * Запоминаем только что обработанный набор файлов, чтобы не вставить его дважды.
+ */
+let recentDropClaim: { key: string; at: number } = { key: '', at: 0 };
+
+function claimDrop(paths: string[]): boolean {
+  const key = paths.map(baseName).sort().join('|');
+  if (!key) return false;
+  const now = Date.now();
+  if (recentDropClaim.key === key && now - recentDropClaim.at < 900) return false;
+  recentDropClaim = { key, at: now };
+  return true;
+}
+
+/** Достаёт пути к локальным файлам из `text/uri-list` (так WebKitGTK отдаёт внешний drop). */
+function filePathsFromDrop(dt: DataTransfer | null): string[] {
+  if (!dt) return [];
+  let raw = '';
+  try {
+    raw = dt.getData('text/uri-list') || dt.getData('text/plain') || '';
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const item = line.trim();
+    if (!item || item.startsWith('#') || !/^file:\/\//i.test(item)) continue;
+    try {
+      const url = new URL(item);
+      let p = decodeURIComponent(url.pathname);
+      if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1);
+      if (url.hostname && url.hostname !== 'localhost') p = `//${url.hostname}${p}`;
+      if (p) out.push(p);
+    } catch {
+      /* некорректный URI — пропускаем */
+    }
+  }
+  return out;
+}
+
+/** Читает перетащенные файлы через Rust-команду и превращает их в File для импорта. */
+async function readDroppedFiles(paths: string[]): Promise<File[]> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const result = await invoke<{
+    files: { name: string; base64: string }[];
+    failed: string[];
+  }>('read_dropped_files', { paths });
+  if (result.failed.length > 0) showDropFailure(result.failed);
+  return Promise.all(result.files.map((f) => fileFromBase64(f.name, f.base64)));
+}
+
+/**
+ * Handles OS file drops anywhere in the window.
+ *
+ * In Tauri the native drag-drop events are the primary path (WebKitGTK does not expose
+ * `DataTransfer.files` for external drops); `text/uri-list` in the DOM drop is a backup.
+ * Together with the Rust navigation guard the webview can never navigate to a dropped file.
+ */
 function useGlobalFileDrop() {
   useEffect(() => {
-    const isFileDrag = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    const isInternalDrag = (e: DragEvent) =>
+      Array.from(e.dataTransfer?.types || []).includes('application/x-collagen-media');
+    const isFileDrag = (e: DragEvent) => {
+      const dt = e.dataTransfer;
+      if (!dt) return false;
+      const types = Array.from(dt.types || []);
+      if (types.includes('Files') || types.includes('text/uri-list')) return true;
+      return (dt.files?.length ?? 0) > 0;
+    };
     const endVisual = () => window.dispatchEvent(new Event('collagen:external-drag-end'));
 
     const onDragEnter = (e: DragEvent) => {
-      if (!isFileDrag(e)) return;
+      if (isInternalDrag(e) || !isFileDrag(e)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      window.dispatchEvent(new Event('collagen:external-drag-start'));
     };
     const onDragOver = (e: DragEvent) => {
-      if (!isFileDrag(e)) return;
+      if (isInternalDrag(e) || !isFileDrag(e)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
     };
     const onDragLeave = (e: DragEvent) => {
-      if (!isFileDrag(e)) return;
+      if (isInternalDrag(e)) return;
       if (!e.relatedTarget) endVisual();
     };
     const onDrop = (e: DragEvent) => {
-      const files = Array.from(e.dataTransfer?.files || []);
-      if (!isFileDrag(e) && files.length === 0) return;
+      if (isInternalDrag(e)) return;
+      const dt = e.dataTransfer;
+      const files = Array.from(dt?.files || []);
+      const tauri = isTauriRuntime();
+      const uriPaths = files.length === 0 && tauri ? filePathsFromDrop(dt) : [];
+      if (!isFileDrag(e) && files.length === 0 && uriPaths.length === 0) return;
       e.preventDefault();
       e.stopPropagation();
       endVisual();
-      if (files.length === 0) return;
-      useEditorStore.getState().setPlaying(false);
-
-      const stack =
-        typeof document.elementsFromPoint === 'function'
-          ? document.elementsFromPoint(e.clientX, e.clientY)
-          : [document.elementFromPoint(e.clientX, e.clientY)];
-      const cellEl = stack
-        .map((n) => (n as HTMLElement | null)?.closest?.('[data-cell-id]') as HTMLElement | null)
-        .find((el): el is HTMLElement => !!el);
-      const targetCellId = cellEl?.getAttribute('data-cell-id') ?? null;
-      const el = stack[0] as HTMLElement | null;
-      const inStage = !!el?.closest('.stage-body') || !!cellEl;
-
-      let point: { x: number; y: number } | null = null;
-      if (inStage && !targetCellId) {
-        const frame = document.querySelector('.stage-frame') as HTMLElement | null;
-        const overlay = document.querySelector('.stage-overlay') as HTMLElement | null;
-        const ds = overlay?.dataset;
-        if (frame && ds && ds.canvasW && ds.canvasH) {
-          const fr = frame.getBoundingClientRect();
-          const cx = parseFloat(ds.canvasX || '0');
-          const cy = parseFloat(ds.canvasY || '0');
-          const w = parseFloat(ds.canvasW);
-          const h = parseFloat(ds.canvasH);
-          if (w > 0.5 && h > 0.5) {
-            point = {
-              x: Math.max(0, Math.min(1, (e.clientX - fr.left - cx) / w)),
-              y: Math.max(0, Math.min(1, (e.clientY - fr.top - cy) / h)),
-            };
-          }
-        }
-        if (!point) point = { x: 0.5, y: 0.5 };
+      if (files.length > 0) {
+        if (tauri && !claimDrop(files.map((f) => f.name))) return;
+        placeDroppedFiles(files, e.clientX, e.clientY);
+        return;
       }
-
-      void importAndPlaceFiles(files, targetCellId, targetCellId ? null : point, { appendIfFull: true });
+      if (uriPaths.length > 0) {
+        if (!claimDrop(uriPaths)) return;
+        const x = e.clientX;
+        const y = e.clientY;
+        void (async () => {
+          try {
+            const parsed = await readDroppedFiles(uriPaths);
+            placeDroppedFiles(parsed, x, y);
+          } catch {
+            showDropFailure(uriPaths.map(baseName));
+          }
+        })();
+      }
     };
 
     window.addEventListener('dragenter', onDragEnter, true);
     window.addEventListener('dragover', onDragOver, true);
     window.addEventListener('dragleave', onDragLeave, true);
     window.addEventListener('drop', onDrop, true);
+
+    let unlistenNative: (() => void) | null = null;
+    let disposed = false;
+    if (isTauriRuntime()) {
+      void (async () => {
+        try {
+          const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+          const off = await getCurrentWebview().onDragDropEvent((event) => {
+            const p = event.payload;
+            if (p.type === 'enter' || p.type === 'over') {
+              window.dispatchEvent(new Event('collagen:external-drag-start'));
+              return;
+            }
+            if (p.type === 'leave') {
+              endVisual();
+              return;
+            }
+            endVisual();
+            const paths = p.paths || [];
+            if (paths.length === 0) return;
+            if (!claimDrop(paths)) return;
+            const pt = nativeDropClientPoint(p.position);
+            void (async () => {
+              try {
+                const files = await readDroppedFiles(paths);
+                placeDroppedFiles(files, pt.x, pt.y);
+              } catch {
+                showDropFailure(paths.map(baseName));
+              }
+            })();
+          });
+          if (disposed) off();
+          else unlistenNative = off;
+        } catch {
+          /* DOM fallback keeps working if native events are unavailable */
+        }
+      })();
+    }
+
     return () => {
+      disposed = true;
+      unlistenNative?.();
       window.removeEventListener('dragenter', onDragEnter, true);
       window.removeEventListener('dragover', onDragOver, true);
       window.removeEventListener('dragleave', onDragLeave, true);
