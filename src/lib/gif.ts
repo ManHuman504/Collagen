@@ -11,7 +11,12 @@ type GifAssetLike = Pick<MediaAsset, 'kind' | 'name' | 'mime'>;
 export interface GifAnimation {
   width: number;
   height: number;
-  frames: HTMLCanvasElement[];
+  /**
+   * Готовые кадры (RGBA). Храним именно ImageData, а не canvas: в WebKitGTK 2.54
+   * рисование с detached-канваса на detached-канвас может давать пустые кадры,
+   * а getImageData/putImageData работают надёжно и на CPU.
+   */
+  frames: ImageData[];
   /** Длительность каждого кадра в миллисекундах. */
   delaysMs: number[];
   /** Полная длительность цикла в миллисекундах (всегда > 0). */
@@ -62,7 +67,7 @@ export function decodeGif(buffer: ArrayBuffer): GifAnimation | null {
     const pctx = patchCanvas.getContext('2d');
     if (!pctx) return null;
 
-    const frames: HTMLCanvasElement[] = [];
+    const frames: ImageData[] = [];
     const delaysMs: number[] = [];
 
     for (const frame of useFrames) {
@@ -84,13 +89,9 @@ export function decodeGif(buffer: ArrayBuffer): GifAnimation | null {
       pctx.putImageData(new ImageData(pixels, dims.width, dims.height), 0, 0);
       wctx.drawImage(patchCanvas, dims.left, dims.top);
 
-      const out = document.createElement('canvas');
-      out.width = width;
-      out.height = height;
-      const octx = out.getContext('2d');
-      if (!octx) continue;
-      octx.drawImage(work, 0, 0);
-      frames.push(out);
+      // Снимок делаем через getImageData: он сразу фиксирует пиксели кадра
+      // (в WebKitGTK ленивое копирование canvas→canvas для detached-канвасов ненадёжно).
+      frames.push(wctx.getImageData(0, 0, width, height));
       delaysMs.push(clampDelay(frame.delay));
 
       // Подготавливаем фон для следующего кадра.

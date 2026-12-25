@@ -161,6 +161,26 @@ const videoCache = new Map<string, VideoEntry>();
 const gifCache = new Map<string, GifEntry>();
 
 /**
+ * Один общий рабочий canvas для показа кадров GIF (putImageData → drawImage).
+ * Кадры хранятся как ImageData; перед отрисовкой конкретного кадра кладём его сюда.
+ */
+let gifScratch: HTMLCanvasElement | null = null;
+let gifScratchCtx: CanvasRenderingContext2D | null = null;
+
+function getGifScratch(
+  width: number,
+  height: number,
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (!gifScratch) {
+    gifScratch = document.createElement('canvas');
+    gifScratchCtx = gifScratch.getContext('2d');
+  }
+  if (gifScratch.width !== width) gifScratch.width = width;
+  if (gifScratch.height !== height) gifScratch.height = height;
+  return gifScratchCtx ? { canvas: gifScratch, ctx: gifScratchCtx } : null;
+}
+
+/**
  * Загружает и декодирует GIF (кадры в памяти). Для обычного статичного GIF
  * получится один кадр — он рисуется так же, как картинка.
  */
@@ -1366,9 +1386,14 @@ export async function renderScene(
           const animation = await waitGifReady(entry);
           if (animation) {
             const frameIndex = gifFrameIndexAt(animation, gifTimeMs);
-            source = animation.frames[frameIndex] ?? animation.frames[0] ?? null;
-            srcW = animation.width;
-            srcH = animation.height;
+            const frame = animation.frames[frameIndex] ?? animation.frames[0];
+            const scratch = frame ? getGifScratch(animation.width, animation.height) : null;
+            if (frame && scratch) {
+              scratch.ctx.putImageData(frame, 0, 0);
+              source = scratch.canvas;
+              srcW = animation.width;
+              srcH = animation.height;
+            }
           }
         } else {
           const frame = await acquireVideoFrame(entry, sceneTime, {

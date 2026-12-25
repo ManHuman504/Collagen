@@ -4,7 +4,7 @@ import { gifFrameIndexAt, isGifAsset, type GifAnimation } from './gif';
 const anim = (delaysMs: number[]): GifAnimation => ({
   width: 10,
   height: 10,
-  frames: delaysMs.map(() => ({}) as HTMLCanvasElement),
+  frames: delaysMs.map(() => ({}) as ImageData),
   delaysMs,
   totalMs: delaysMs.reduce((a, b) => a + b, 0),
 });

@@ -686,6 +686,11 @@ pub fn run() {
         if std::env::var_os("__NV_DISABLE_EXPLICIT_SYNC").is_none() {
             std::env::set_var("__NV_DISABLE_EXPLICIT_SYNC", "1");
         }
+        // GTK3 на Wayland берёт app_id окна из имени программы (g_get_prgname), а не из
+        // GtkApplication ID. Без этого KDE искал .desktop «collagen» и показывал вместо
+        // иконки приложения стандартную заглушку «W». Имя должно совпадать с
+        // идентификатором приложения и файлом ru.kollagen.app.desktop.
+        webkit2gtk::glib::set_prgname(Some("ru.kollagen.app"));
     }
 
     tauri::Builder::default()
