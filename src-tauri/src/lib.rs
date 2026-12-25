@@ -265,16 +265,23 @@ fn ffmpeg_args(
             );
         }
         "gif" => {
-            args.extend(
-                [
-                    "-vf",
-                    "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
-                    "-loop",
-                    "0",
-                ]
-                .iter()
-                .map(|s| s.to_string()),
+            // Качество управляет числом цветов палитры и дизерингом:
+            // низкое — меньше цветов и без «шума» (файл сильно меньше),
+            // высокое — до 256 цветов и плавный sierra2_4a.
+            let colors = ((48.0 + q * 208.0).round() as i32).clamp(16, 256);
+            let dither = if q >= 0.72 {
+                "sierra2_4a"
+            } else if q >= 0.45 {
+                "bayer:bayer_scale=4"
+            } else if q >= 0.2 {
+                "bayer:bayer_scale=3"
+            } else {
+                "none"
+            };
+            let vf = format!(
+                "split[s0][s1];[s0]palettegen=max_colors={colors}:stats_mode=diff[p];[s1][p]paletteuse=dither={dither}:diff_mode=rectangle"
             );
+            args.extend(["-vf".to_string(), vf, "-loop".to_string(), "0".to_string()]);
         }
         other => {
             return Err(format!("Неподдерживаемый формат видео: {other}"));
@@ -533,6 +540,79 @@ fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), Str
     Ok(())
 }
 
+/// Перекодирует видео в совместимый H.264 MP4 (без звука) через ffmpeg.
+///
+/// Нужно для видео, которые WebView не умеет декодировать напрямую (например,
+/// HEVC из Android Motion Photo) или у которых не применяется поворот кадра.
+/// Заодно ffmpeg применяет display-matrix (autorotate), поэтому портретные
+/// ролики приходят в правильной ориентации. Возвращает base64 готового MP4.
+#[tauri::command]
+async fn transcode_video_base64(input_base64: String) -> Result<String, String> {
+    ensure_ffmpeg()?;
+    let bytes = decode_base64(&input_base64)?;
+    if bytes.is_empty() {
+        return Err("Пустой видеофайл для перекодирования".to_string());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = export_root().join(format!("transcode_{stamp}_{}", std::process::id()));
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+    let input = dir.join("input.bin");
+    let output = dir.join("output.mp4");
+    fs::write(&input, &bytes).map_err(|e| format!("Не удалось записать видео: {e}"))?;
+
+    let input_s = input.to_string_lossy().to_string();
+    let output_s = output.to_string_lossy().to_string();
+    let args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        input_s,
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-an".to_string(),
+        "-c:v".to_string(),
+        "libx264".to_string(),
+        "-preset".to_string(),
+        "veryfast".to_string(),
+        "-crf".to_string(),
+        "23".to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        output_s,
+    ];
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+    })
+    .await;
+
+    let response = match result {
+        Ok(Ok(out)) if out.status.success() => fs::read(&output)
+            .map(|b| BASE64.encode(b))
+            .map_err(|e| format!("Не удалось прочитать перекодированное видео: {e}")),
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail: String = stderr.trim().chars().take(800).collect();
+            Err(format!("Не удалось перекодировать видео (ffmpeg): {detail}"))
+        }
+        Ok(Err(e)) => Err(format!("Не удалось запустить ffmpeg: {e}")),
+        Err(e) => Err(format!("Не удалось дождаться ffmpeg: {e}")),
+    };
+    remove_dir_if_exists(&dir);
+    response
+}
+
 /// Информация о платформе для анонимной статистики (без имени хоста и пользователя).
 #[derive(serde::Serialize)]
 struct SystemInfo {
@@ -705,7 +785,8 @@ pub fn run() {
             video_finish_base64,
             video_cancel,
             get_system_info,
-            read_dropped_files
+            read_dropped_files,
+            transcode_video_base64
         ])
         .setup(|app| {
             let mut config = app
@@ -803,8 +884,19 @@ mod tests {
         let gif = ffmpeg_args("gif", 15, 0.5, "/tmp/frame_%06d.jpg", "/tmp/out.gif")
             .unwrap()
             .join(" ");
-        assert!(gif.contains("palettegen=max_colors=256"));
+        assert!(gif.contains("palettegen=max_colors=152"));
+        assert!(gif.contains("paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"));
         assert!(gif.contains("-loop 0"));
+        let gifLow = ffmpeg_args("gif", 15, 0.1, "/tmp/frame_%06d.jpg", "/tmp/out.gif")
+            .unwrap()
+            .join(" ");
+        assert!(gifLow.contains("palettegen=max_colors=69"));
+        assert!(gifLow.contains("paletteuse=dither=none"));
+        let gifHigh = ffmpeg_args("gif", 15, 0.9, "/tmp/frame_%06d.jpg", "/tmp/out.gif")
+            .unwrap()
+            .join(" ");
+        assert!(gifHigh.contains("palettegen=max_colors=235"));
+        assert!(gifHigh.contains("paletteuse=dither=sierra2_4a"));
 
         assert!(ffmpeg_args("avi", 30, 0.5, "a", "b").is_err());
     }

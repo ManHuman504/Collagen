@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import type { MediaAsset, Project } from '../domain/types';
 import { DEFAULT_CROP } from '../domain/defaults';
+import { extractMotionPhoto } from '../lib/livePhoto';
+import { prepareVideoSmart } from '../lib/media';
 
 const DB_NAME = 'collagen';
 const DB_VERSION = 1;
@@ -69,17 +71,25 @@ async function kvSet(key: string, value: unknown): Promise<boolean> {
 export async function saveMediaBlob(id: string, blob: Blob): Promise<boolean> {
   const db = await openDb();
   if (!db) return false;
-  return new Promise<boolean>((resolve) => {
-    try {
-      const tx = db.transaction(STORE_MEDIA, 'readwrite');
-      tx.objectStore(STORE_MEDIA).put(blob, id);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
-    } catch {
-      resolve(false);
-    }
-  });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const ok = await new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_MEDIA, 'readwrite');
+        tx.objectStore(STORE_MEDIA).put(blob, id);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+    if (!ok) continue;
+    // Проверяем, что blob действительно сохранился целиком (в WebKitGTK
+    // редкие сбои записи давали обрезанный файл — например, битую картинку).
+    const stored = await getMediaBlob(id);
+    if (stored && stored.size === blob.size) return true;
+  }
+  return false;
 }
 
 function motionBlobKey(id: string): string {
@@ -158,6 +168,7 @@ export async function loadProject(): Promise<Project | null> {
       missing.add(meta.id);
       continue;
     }
+    let restoredBlob = blob;
     let live = meta.live;
     if (live) {
       const motionBlob = await getMediaBlob(motionBlobKey(meta.id));
@@ -166,11 +177,29 @@ export async function loadProject(): Promise<Project | null> {
       } else {
         live = undefined;
       }
+    } else if (meta.kind === 'image' && /\.(jpe?g)$/i.test(meta.name)) {
+      // Миграция старых проектов: Android Motion Photo раньше мог сохраниться
+      // как обычный JPEG (встроенный MP4 не отделялся). Извлекаем ролик сейчас,
+      // чтобы Live Photo снова анимировалась без повторного добавления файла.
+      try {
+        const extracted = extractMotionPhoto(new Uint8Array(await blob.arrayBuffer()));
+        if (extracted) {
+          const rawMotion = new Blob([extracted.motion.slice()], { type: 'video/mp4' });
+          const motion = await prepareVideoSmart(rawMotion, 'motion.mp4');
+          const rawStill = new Blob([extracted.still.slice()], { type: blob.type || 'image/jpeg' });
+          live = { videoUrl: motion.url, duration: motion.duration, source: 'android' };
+          restoredBlob = rawStill;
+          await saveMediaBlob(meta.id, rawStill);
+          await saveMotionBlob(meta.id, motion.blob);
+        }
+      } catch (err) {
+        live = undefined;
+      }
     }
     restoredMedia.push({
       ...meta,
       ...(live ? { live } : {}),
-      url: URL.createObjectURL(blob),
+      url: URL.createObjectURL(restoredBlob),
     });
   }
 

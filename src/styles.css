@@ -4673,3 +4673,277 @@ input[type='range']:focus-visible {
 .brand-btn .logo-mark {
   border-radius: 8px;
 }
+
+/* ---------- Export queue ---------- */
+
+.export-queue {
+  flex: 0 0 auto;
+  max-height: 36%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 16px 8px 22px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.export-queue-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-queue-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.export-queue-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.export-queue .link-btn {
+  font-size: 11px;
+}
+
+.export-queue-list {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 5px;
+}
+
+.export-queue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 6px 8px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.export-queue-item.is-running {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+.export-queue-icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+}
+
+.export-queue-item.is-running .export-queue-icon {
+  color: var(--accent);
+}
+
+.export-queue-item.is-running .export-queue-icon svg {
+  animation: spin 1s linear infinite;
+}
+
+.export-queue-item.is-done .export-queue-icon {
+  color: var(--selection);
+}
+
+.export-queue-item.is-error .export-queue-icon {
+  color: var(--danger);
+}
+
+.export-queue-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.export-queue-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.export-queue-line strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.export-queue-state {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.export-queue-state.is-running {
+  color: var(--accent);
+}
+
+.export-queue-state.is-done {
+  color: var(--selection);
+}
+
+.export-queue-state.is-error {
+  color: var(--danger);
+}
+
+.export-queue-sub {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.export-queue-track {
+  height: 4px;
+  margin-top: 3px;
+}
+
+.export-queue-path {
+  font-size: 10.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-queue-error {
+  max-height: 56px;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--danger);
+  word-break: break-word;
+}
+
+.export-queue-action {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  background: transparent;
+}
+
+.export-queue-action:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.export-queue-badge {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 65;
+  min-width: 230px;
+  max-width: 340px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px 11px 11px;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+  text-align: left;
+  transition: transform 0.15s var(--ease-out), border-color 0.15s;
+}
+
+.export-queue-badge:hover {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+}
+
+.app.has-timeline .export-queue-badge {
+  bottom: 182px;
+}
+
+.export-queue-badge-icon {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.export-queue-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+
+.export-queue-badge-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.export-queue-badge-text strong {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.export-queue-badge-text small {
+  font-size: 10.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.export-queue-badge-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}

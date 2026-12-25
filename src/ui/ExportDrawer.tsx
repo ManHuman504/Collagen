@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Aperture,
   ArrowUpFromLine,
@@ -8,17 +8,23 @@ import {
   Film,
   Image as ImageIcon,
   Info,
+  LoaderCircle,
   X,
 } from 'lucide-react';
-import type { ExportPhase, ExportProgress, ExportResult } from '../domain/types';
+import type { ExportPhase, ExportProgress } from '../domain/types';
 import { useEditorStore } from '../state/editorStore';
-import { useAnalyticsStore } from '../state/analyticsStore';
+import {
+  cancelExportJob,
+  clearFinishedExports,
+  enqueueExport,
+  removeExportJob,
+  useExportQueueStore,
+  type ExportJob,
+} from '../state/exportQueueStore';
 import { useT } from '../i18n';
 import type { TranslationKey } from '../i18n';
-import { ExportCancelledError, exportStill, exportVideo, isTauriRuntime } from '../export';
-import { exportLive } from '../export/live';
+import { isTauriRuntime } from '../export';
 import type { LiveVariant } from '../export/live';
-import { trackEvent } from '../lib/analytics';
 import { cleanNumber } from '../lib/geometry';
 
 type StillFormat = 'png' | 'jpeg' | 'pdf';
@@ -71,6 +77,7 @@ function ExportDrawerInner() {
   const setExportOpen = useEditorStore((s) => s.setExportOpen);
 
   const tauri = useMemo(() => isTauriRuntime(), []);
+  const jobs = useExportQueueStore((s) => s.jobs);
   const [tab, setTab] = useState<ExportTab>(mode === 'motion' ? 'video' : 'frame');
 
   const [stillFormat, setStillFormat] = useState<StillFormat>('png');
@@ -91,40 +98,20 @@ function ExportDrawerInner() {
   const defaultName = (project.name.trim() || t('app.name')).trim();
   const [fileName, setFileName] = useState(defaultName);
 
-  const [status, setStatus] = useState<'idle' | 'working' | 'done' | 'error' | 'cancelled'>('idle');
-  const [progress, setProgress] = useState<ExportProgress | null>(null);
-  const [result, setResult] = useState<ExportResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const working = status === 'working';
-
-  const close = () => {
-    if (working) return;
-    setExportOpen(false);
-  };
+  const close = () => setExportOpen(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !working) setExportOpen(false);
+      if (e.key === 'Escape') setExportOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
     };
-  }, [working, setExportOpen]);
-
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
+  }, [setExportOpen]);
 
   const resetResult = () => {
-    if (working) return;
-    setStatus('idle');
-    setProgress(null);
-    setResult(null);
-    setError(null);
+    /* настройки можно менять, пока очередь рендерит предыдущие задания */
   };
 
   const aspect = project.frameAspect > 0 ? project.frameAspect : 1;
@@ -158,141 +145,165 @@ function ExportDrawerInner() {
     return t(map[p.phase]);
   };
 
-  const runStill = async () => {
-    if (working) return;
-    setStatus('working');
-    setError(null);
-    setResult(null);
-    setProgress({ phase: 'preparing', ratio: 0, message: '' });
+  const pickSavePath = async (opts: {
+    title: string;
+    name: string;
+    exts: string[];
+    defaultPath: string;
+  }): Promise<string | null> => {
+    if (!tauri) return null;
     try {
-      const res = await exportStill(
-        project,
-        mode === 'motion' ? playhead : 0,
-        {
-          format: stillFormat,
-          width: stillWidth,
-          quality: stillQuality,
-          dpi,
-          fileName: fileName.trim() || defaultName,
-        },
-        (p) => setProgress(p),
-      );
-      trackEvent('export_success', { format: stillFormat, width: stillWidth, height: sDims.height });
-      useAnalyticsStore.getState().noteExportDone();
-      setResult(res);
-      setStatus('done');
-      setProgress({ phase: 'done', ratio: 1 });
-    } catch (err) {
-      if (err instanceof ExportCancelledError) {
-        setStatus('cancelled');
-        setProgress({ phase: 'cancelled', ratio: 0 });
-      } else {
-        setStatus('error');
-        setError(errorMessage(err));
-      }
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const chosen = await save({
+        title: opts.title,
+        defaultPath: opts.defaultPath,
+        filters: [{ name: opts.name, extensions: opts.exts }],
+      });
+      if (!chosen || typeof chosen !== 'string' || !chosen.trim()) return null;
+      return chosen.trim();
+    } catch {
+      return null;
     }
   };
 
-  const runVideo = async () => {
-    if (working) return;
-    setStatus('working');
-    setError(null);
-    setResult(null);
-    setProgress({ phase: 'preparing', ratio: 0 });
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    try {
-      const res = await exportVideo(
+  const ensureExt = (path: string, ext: string): string => {
+    const lower = path.toLowerCase();
+    const allowed = ext === 'jpg' || ext === 'jpeg' ? ['jpg', 'jpeg'] : [ext];
+    return allowed.some((e) => lower.endsWith(`.${e}`)) ? path : `${path}.${ext}`;
+  };
+
+  const pathName = (path: string): string => path.replace(/^.*[\\/]/, '') || path;
+
+  const onExport = async () => {
+    if (effectiveTab === 'video' && videoDisabledInBrowser) return;
+    if (effectiveTab === 'live' && liveDisabledInBrowser) return;
+    const base = fileName.trim() || defaultName;
+
+    if (effectiveTab === 'video') {
+      const ext = videoFormat;
+      let savePath: string | undefined;
+      if (tauri) {
+        const chosen = await pickSavePath({
+          title:
+            videoFormat === 'mp4'
+              ? 'Экспорт видео MP4'
+              : videoFormat === 'webm'
+                ? 'Экспорт видео WebM'
+                : 'Экспорт анимации GIF',
+          name: videoFormat === 'mp4' ? 'Видео MP4' : videoFormat === 'webm' ? 'Видео WebM' : 'Анимация GIF',
+          exts: [ext],
+          defaultPath: `${base}.${ext}`,
+        });
+        if (!chosen) return;
+        savePath = ensureExt(chosen, ext);
+      }
+      enqueueExport({
+        kind: 'video',
+        label: `${videoFormat.toUpperCase()} · ${vDims.width}×${vDims.height} · ${fps} fps · ${Math.round(videoQuality * 100)}%`,
+        displayName: savePath ? pathName(savePath) : `${base}.${ext}`,
         project,
-        {
+        options: {
           format: videoFormat,
           width: videoWidth,
           fps,
           quality: videoQuality,
-          fileName: fileName.trim() || defaultName,
+          fileName: base,
+          savePath,
         },
-        (p) => setProgress(p),
-        ctrl.signal,
-      );
-      trackEvent('export_success', { format: videoFormat, width: vDims.width, height: vDims.height });
-      useAnalyticsStore.getState().noteExportDone();
-      setResult(res);
-      setStatus('done');
-      setProgress({ phase: 'done', ratio: 1 });
-    } catch (err) {
-      if (err instanceof ExportCancelledError || ctrl.signal.aborted) {
-        setStatus('cancelled');
-        setProgress({ phase: 'cancelled', ratio: 0 });
-      } else {
-        setStatus('error');
-        setError(errorMessage(err));
-      }
-    } finally {
-      abortRef.current = null;
+        analytics: { format: videoFormat, width: vDims.width, height: vDims.height },
+      });
+      return;
     }
-  };
 
-  const runLive = async () => {
-    if (working) return;
-    setStatus('working');
-    setError(null);
-    setResult(null);
-    setProgress({ phase: 'preparing', ratio: 0 });
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    try {
-      const res = await exportLive(
+    if (effectiveTab === 'live') {
+      let savePath: string | undefined;
+      if (tauri) {
+        const chosen = await pickSavePath({
+          title: 'Экспорт Live Photo',
+          name: 'JPEG',
+          exts: ['jpg', 'jpeg'],
+          defaultPath: `${base}.jpg`,
+        });
+        if (!chosen) return;
+        savePath = ensureExt(chosen, 'jpg');
+      }
+      enqueueExport({
+        kind: 'live',
+        label: `${liveVariant === 'android' ? 'Motion Photo' : 'Live Photo'} · ${liveDims.width}×${liveDims.height} · ${liveFps} fps`,
+        displayName: savePath
+          ? liveVariant === 'apple'
+            ? `${pathName(savePath)} + .mov`
+            : pathName(savePath)
+          : `${base}.jpg`,
         project,
-        {
+        options: {
           variant: liveVariant,
           width: liveWidth,
           fps: liveFps,
           quality: liveQuality,
-          fileName: fileName.trim() || defaultName,
+          fileName: base,
+          savePath,
         },
-        (p) => setProgress(p),
-        ctrl.signal,
-      );
-      trackEvent('export_success', { format: 'live', width: liveDims.width, height: liveDims.height });
-      useAnalyticsStore.getState().noteExportDone();
-      setResult(res);
-      setStatus('done');
-      setProgress({ phase: 'done', ratio: 1 });
-    } catch (err) {
-      if (err instanceof ExportCancelledError || ctrl.signal.aborted) {
-        setStatus('cancelled');
-        setProgress({ phase: 'cancelled', ratio: 0 });
-      } else {
-        setStatus('error');
-        setError(errorMessage(err));
-      }
-    } finally {
-      abortRef.current = null;
+        analytics: { format: 'live', width: liveDims.width, height: liveDims.height },
+      });
+      return;
     }
-  };
 
-  const cancelExport = () => {
-    abortRef.current?.abort();
-  };
-
-  const onExport = () => {
-    if (effectiveTab === 'video') void runVideo();
-    else if (effectiveTab === 'live') void runLive();
-    else void runStill();
+    const ext = extFor(stillFormat);
+    let savePath: string | undefined;
+    if (tauri) {
+      const chosen = await pickSavePath({
+        title: 'Сохранить изображение',
+        name: stillFormat === 'png' ? 'PNG' : stillFormat === 'jpeg' ? 'JPEG' : 'PDF',
+        exts: stillFormat === 'jpeg' ? ['jpg', 'jpeg'] : [ext],
+        defaultPath: `${base}.${ext}`,
+      });
+      if (!chosen) return;
+      savePath = ensureExt(chosen, ext);
+    }
+    enqueueExport({
+      kind: 'still',
+      label: `${stillFormat === 'jpeg' ? 'JPG' : stillFormat.toUpperCase()} · ${sDims.width}×${sDims.height}${
+        stillFormat !== 'png' ? ` · ${Math.round(stillQuality * 100)}%` : ''
+      }`,
+      displayName: savePath ? pathName(savePath) : `${base}.${ext}`,
+      time: mode === 'motion' ? playhead : 0,
+      project,
+      options: {
+        format: stillFormat,
+        width: stillWidth,
+        quality: stillQuality,
+        dpi,
+        fileName: base,
+        savePath,
+      },
+      analytics: { format: stillFormat, width: sDims.width, height: sDims.height },
+    });
   };
 
   const videoDisabledInBrowser = !tauri && videoFormat !== 'webm';
   const liveDisabledInBrowser = !tauri;
+  const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
   const canExport =
-    !working &&
     !(effectiveTab === 'video' && videoDisabledInBrowser) &&
     !(effectiveTab === 'live' && liveDisabledInBrowser);
 
   const switchTab = (next: ExportTab) => {
-    if (working || next === tab) return;
+    if (next === tab) return;
     setTab(next);
     resetResult();
   };
+
+  const jobStatusText = (job: ExportJob): string => {
+    if (job.status === 'queued') return t('export.queueQueued');
+    if (job.status === 'running') return phaseText(job.progress);
+    if (job.status === 'done') return t('export.done');
+    if (job.status === 'cancelled') return t('export.cancelled');
+    return errorMessage(job.error ?? t('export.error'));
+  };
+  const finishedCount = jobs.filter(
+    (j) => j.status === 'done' || j.status === 'error' || j.status === 'cancelled',
+  ).length;
 
   return (
     <div
@@ -319,7 +330,6 @@ function ExportDrawerInner() {
             type="button"
             className="icon-btn"
             onClick={close}
-            disabled={working}
             aria-label={t('action.close')}
           >
             <X size={18} />
@@ -371,7 +381,6 @@ function ExportDrawerInner() {
                     <button
                       key={f}
                       type="button"
-                      disabled={working}
                       className={`format-card${videoFormat === f ? ' is-active' : ''}`}
                       onClick={() => {
                         setVideoFormat(f);
@@ -409,7 +418,6 @@ function ExportDrawerInner() {
                     <button
                       key={r.value}
                       type="button"
-                      disabled={working}
                       className={videoWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setVideoWidth(r.value);
@@ -430,7 +438,6 @@ function ExportDrawerInner() {
                       <button
                         key={v}
                         type="button"
-                        disabled={working}
                         className={fps === v ? 'is-active' : ''}
                         onClick={() => {
                           setFps(v);
@@ -453,7 +460,6 @@ function ExportDrawerInner() {
                     max={1}
                     step={0.01}
                     value={videoQuality}
-                    disabled={working || videoFormat === 'gif'}
                     onChange={(e) => {
                       setVideoQuality(Number(e.target.value));
                       resetResult();
@@ -485,7 +491,6 @@ function ExportDrawerInner() {
                     <button
                       key={v}
                       type="button"
-                      disabled={working}
                       className={`format-card${liveVariant === v ? ' is-active' : ''}`}
                       onClick={() => {
                         setLiveVariant(v);
@@ -514,7 +519,6 @@ function ExportDrawerInner() {
                     <button
                       key={r.value}
                       type="button"
-                      disabled={working}
                       className={liveWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setLiveWidth(r.value);
@@ -535,7 +539,6 @@ function ExportDrawerInner() {
                       <button
                         key={v}
                         type="button"
-                        disabled={working}
                         className={liveFps === v ? 'is-active' : ''}
                         onClick={() => {
                           setLiveFps(v);
@@ -558,7 +561,6 @@ function ExportDrawerInner() {
                     max={1}
                     step={0.01}
                     value={liveQuality}
-                    disabled={working}
                     onChange={(e) => {
                       setLiveQuality(Number(e.target.value));
                       resetResult();
@@ -584,7 +586,6 @@ function ExportDrawerInner() {
                     <button
                       key={f}
                       type="button"
-                      disabled={working}
                       className={`format-card${stillFormat === f ? ' is-active' : ''}`}
                       onClick={() => {
                         setStillFormat(f);
@@ -616,7 +617,6 @@ function ExportDrawerInner() {
                     <button
                       key={r.value}
                       type="button"
-                      disabled={working}
                       className={stillWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setStillWidth(r.value);
@@ -637,7 +637,6 @@ function ExportDrawerInner() {
                       <button
                         key={v}
                         type="button"
-                        disabled={working}
                         className={dpi === v ? 'is-active' : ''}
                         onClick={() => {
                           setDpi(v);
@@ -663,7 +662,6 @@ function ExportDrawerInner() {
                     max={1}
                     step={0.01}
                     value={stillQuality}
-                    disabled={working}
                     onChange={(e) => {
                       setStillQuality(Number(e.target.value));
                       resetResult();
@@ -683,7 +681,6 @@ function ExportDrawerInner() {
                 id="export-filename"
                 type="text"
                 value={fileName}
-                disabled={working}
                 spellCheck={false}
                 maxLength={80}
                 onChange={(e) => {
@@ -696,81 +693,97 @@ function ExportDrawerInner() {
           </div>
         </div>
 
-        <footer className="export-foot">
-          {(status === 'working' || status === 'done' || status === 'error' || status === 'cancelled') && (
-            <div className={`export-status is-${status}`}>
-              {status === 'working' && (
-                <>
-                  <div className="export-progress-head">
-                    <span>{phaseText(progress)}</span>
-                    <span className="export-progress-num">
-                      {progress?.phase === 'rendering' && progress.frame != null
-                        ? `${progress.frame} / ${progress.totalFrames ?? totalFrames}`
-                        : `${Math.round((progress?.ratio ?? 0) * 100)}%`}
-                    </span>
-                  </div>
-                  <div className="export-progress-track">
-                    <div
-                      className="export-progress-fill"
-                      style={{ width: `${Math.max(3, Math.min(100, (progress?.ratio ?? 0) * 100))}%` }}
-                    />
-                  </div>
-                  <p className="export-note">{t('export.exportingNote')}</p>
-                </>
-              )}
-              {status === 'done' && (
-                <div className="export-result-line">
-                  <span className="export-result-icon is-ok">
-                    <Check size={15} />
-                  </span>
-                  <div>
-                    <strong>{t('export.done')}</strong>
-                    <p>
-                      {result?.path
-                        ? t('export.savedTo', { path: result.path })
-                        : t('export.savedDownloads')}
-                    </p>
-                  </div>
-                </div>
-              )}
-              {status === 'error' && (
-                <div className="export-result-line">
-                  <span className="export-result-icon is-error">
-                    <CircleAlert size={15} />
-                  </span>
-                  <div>
-                    <strong>{t('export.error')}</strong>
-                    <p>{error}</p>
-                  </div>
-                </div>
-              )}
-              {status === 'cancelled' && (
-                <div className="export-result-line">
-                  <span className="export-result-icon">
-                    <X size={15} />
-                  </span>
-                  <div>
-                    <strong>{t('export.cancelled')}</strong>
-                  </div>
-                </div>
+        {jobs.length > 0 && (
+          <div className="export-queue" role="region" aria-label={t('export.queue')}>
+            <div className="export-queue-head">
+              <div className="export-queue-title">
+                <span>{t('export.queue')}</span>
+                {hasActive && <span className="export-queue-count">{jobs.filter((j) => j.status === 'queued' || j.status === 'running').length}</span>}
+              </div>
+              {finishedCount > 0 && (
+                <button type="button" className="link-btn" onClick={clearFinishedExports}>
+                  {t('export.queueClear')}
+                </button>
               )}
             </div>
-          )}
+            <div className="export-queue-list">
+              {jobs.map((job) => {
+                const isRunning = job.status === 'running';
+                const isActiveJob = isRunning || job.status === 'queued';
+                const pct = Math.max(0, Math.min(100, Math.round((job.progress?.ratio ?? 0) * 100)));
+                return (
+                  <div key={job.id} className={`export-queue-item is-${job.status}`}>
+                    <span className="export-queue-icon">
+                      {isRunning ? (
+                        <LoaderCircle size={15} />
+                      ) : job.status === 'done' ? (
+                        <Check size={15} />
+                      ) : job.status === 'error' ? (
+                        <CircleAlert size={15} />
+                      ) : job.status === 'cancelled' ? (
+                        <X size={15} />
+                      ) : (
+                        <Clock3 size={15} />
+                      )}
+                    </span>
+                    <div className="export-queue-main">
+                      <div className="export-queue-line">
+                        <strong>{job.spec.displayName}</strong>
+                        <span className={`export-queue-state is-${job.status}`}>
+                          {jobStatusText(job)}
+                          {isRunning && job.progress?.phase === 'rendering' && job.progress.frame != null
+                            ? ` · ${job.progress.frame}/${job.progress.totalFrames ?? '?'}`
+                            : isRunning
+                              ? ` · ${pct}%`
+                              : ''}
+                        </span>
+                      </div>
+                      <div className="export-queue-sub">{job.spec.label}</div>
+                      {isRunning && (
+                        <div className="export-progress-track export-queue-track">
+                          <div
+                            className="export-progress-fill"
+                            style={{ width: `${Math.max(3, pct)}%` }}
+                          />
+                        </div>
+                      )}
+                      {job.status === 'done' && job.result?.path && (
+                        <div className="export-queue-path" title={job.result.path}>
+                          {t('export.savedTo', { path: job.result.path })}
+                        </div>
+                      )}
+                      {job.status === 'error' && job.error && (
+                        <div className="export-queue-error">{job.error}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="export-queue-action"
+                      title={isActiveJob ? t('export.cancel') : t('export.queueRemove')}
+                      aria-label={isActiveJob ? t('export.cancel') : t('export.queueRemove')}
+                      onClick={() =>
+                        isActiveJob ? cancelExportJob(job.id) : removeExportJob(job.id)
+                      }
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
+        <footer className="export-foot">
           <div className="export-actions">
-            {working && (effectiveTab === 'video' || effectiveTab === 'live') && (
-              <button type="button" className="btn-soft btn-danger-soft" onClick={cancelExport}>
-                {t('export.cancel')}
-              </button>
-            )}
             <button
               type="button"
               className="btn-primary export-submit"
               disabled={!canExport}
-              onClick={onExport}
+              onClick={() => void onExport()}
             >
               <ArrowUpFromLine size={15} />
-              <span>{working ? phaseText(progress) : t('export.export')}</span>
+              <span>{hasActive ? t('export.addQueue') : t('export.export')}</span>
             </button>
           </div>
         </footer>

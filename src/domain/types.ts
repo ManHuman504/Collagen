@@ -191,6 +191,8 @@ export interface ExportStillOptions {
   /** PDF rasterization DPI (page size is derived from pixels / dpi). */
   dpi?: number;
   fileName: string;
+  /** Готовый путь сохранения (для очереди экспорта — без повторного диалога). */
+  savePath?: string;
 }
 
 export interface ExportVideoOptions {
@@ -201,6 +203,8 @@ export interface ExportVideoOptions {
   /** Video bitrate/quality hint 0..1; higher = better. */
   quality?: number;
   fileName: string;
+  /** Готовый путь сохранения (для очереди экспорта — без повторного диалога). */
+  savePath?: string;
 }
 
 export type ExportPhase =

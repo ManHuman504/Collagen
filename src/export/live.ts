@@ -21,6 +21,8 @@ export interface ExportLiveOptions {
   quality?: number;
   /** Base file name without extension. */
   fileName: string;
+  /** Готовый путь для .jpg (для очереди экспорта — без повторного диалога). */
+  savePath?: string;
 }
 
 function isTauriRuntime(): boolean {
@@ -150,8 +152,9 @@ export async function exportLive(
   const totalFrames = Math.max(1, Math.round(liveDuration * fps));
   const identifier = makeIdentifier();
 
-  // Let the user pick the output file before rendering.
-  let jpgPath = await pickSavePath(`${base}.jpg`);
+  // Let the user pick the output file before rendering (or use the path picked
+  // when the job was queued).
+  let jpgPath = options.savePath?.trim() ? options.savePath.trim() : await pickSavePath(`${base}.jpg`);
   if (!/\.(jpe?g)$/i.test(jpgPath)) jpgPath = `${jpgPath}.jpg`;
   const movPath = options.variant === 'apple' ? jpgPath.replace(/\.jpe?g$/i, '') + '.mov' : null;
 

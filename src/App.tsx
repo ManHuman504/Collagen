@@ -16,6 +16,7 @@ import { CanvasStage } from './ui/CanvasStage';
 import { Inspector } from './ui/Inspector';
 import { Timeline } from './ui/Timeline';
 import { ExportDrawer } from './ui/ExportDrawer';
+import { ExportQueueBadge } from './ui/ExportQueueBadge';
 import { PreferencesModal } from './ui/PreferencesModal';
 import { WelcomeModal } from './ui/WelcomeModal';
 import { ReleaseNotesModal } from './ui/ReleaseNotesModal';
@@ -514,6 +515,7 @@ export default function App() {
       </div>
       {mode === 'motion' && <Timeline />}
       <ExportDrawer />
+      <ExportQueueBadge />
       <PreferencesModal />
       <WelcomeModal />
       <ReleaseNotesModal />

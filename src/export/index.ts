@@ -201,23 +201,31 @@ function saveBytesInBrowser(bytes: Uint8Array, fileName: string, mime: string): 
 }
 
 /** Сохранение в Tauri: системный диалог `save` → команда Rust `save_binary_file`. */
-async function saveBytesInTauri(bytes: Uint8Array, spec: SaveSpec): Promise<ExportResult> {
-  const [core, dialog] = await Promise.all([
-    import('@tauri-apps/api/core'),
-    import('@tauri-apps/plugin-dialog'),
-  ]);
-
-  const chosen = await dialog.save({
-    title: spec.title,
-    defaultPath: `${spec.base}.${spec.ext}`,
-    filters: [{ name: spec.filterName, extensions: spec.filterExts }],
-  });
-  if (!chosen || typeof chosen !== 'string' || !chosen.trim()) {
-    throw new ExportCancelledError();
+async function saveBytesInTauri(
+  bytes: Uint8Array,
+  spec: SaveSpec,
+  presetPath?: string,
+): Promise<ExportResult> {
+  let path: string;
+  if (presetPath && presetPath.trim()) {
+    path = ensureExtension(presetPath.trim(), spec.ext);
+  } else {
+    const [core, dialog] = await Promise.all([
+      import('@tauri-apps/api/core'),
+      import('@tauri-apps/plugin-dialog'),
+    ]);
+    const chosen = await dialog.save({
+      title: spec.title,
+      defaultPath: `${spec.base}.${spec.ext}`,
+      filters: [{ name: spec.filterName, extensions: spec.filterExts }],
+    });
+    if (!chosen || typeof chosen !== 'string' || !chosen.trim()) {
+      throw new ExportCancelledError();
+    }
+    path = ensureExtension(chosen, spec.ext);
   }
-
-  const path = ensureExtension(chosen, spec.ext);
-  await core.invoke('save_binary_file', { path, base64Data: bytesToBase64(bytes) });
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('save_binary_file', { path, base64Data: bytesToBase64(bytes) });
   return { fileName: pathBaseName(path), path };
 }
 
@@ -258,11 +266,13 @@ export async function exportStill(
   time: number,
   options: ExportStillOptions,
   onProgress?: (p: ExportProgress) => void,
+  signal?: AbortSignal,
 ): Promise<ExportResult> {
   const report = makeProgressReporter(onProgress);
   report({ phase: 'preparing', ratio: 0 });
 
   try {
+    if (signal?.aborted) throw new ExportCancelledError();
     const format = options.format;
     if (format !== 'png' && format !== 'jpeg' && format !== 'pdf') {
       throw new Error(`Неизвестный формат экспорта: ${String(format)}`);
@@ -272,6 +282,7 @@ export async function exportStill(
 
     report({ phase: 'rendering', ratio: 0.3 });
     const canvas = await renderStillCanvas(project, time, options);
+    if (signal?.aborted) throw new ExportCancelledError();
 
     let bytes: Uint8Array;
     let spec: SaveSpec;
@@ -315,9 +326,10 @@ export async function exportStill(
     }
 
     report({ phase: 'saving', ratio: 0.8 });
+    if (signal?.aborted) throw new ExportCancelledError();
     let result: ExportResult;
     if (isTauriRuntime()) {
-      result = await saveBytesInTauri(bytes, spec);
+      result = await saveBytesInTauri(bytes, spec, options.savePath);
     } else {
       result = saveBytesInBrowser(bytes, `${base}.${spec.ext}`, spec.mime);
     }
@@ -369,6 +381,7 @@ interface VideoPlan {
   duration: number;
   totalFrames: number;
   base: string;
+  savePath?: string;
 }
 
 function planVideo(project: Project, options: ExportVideoOptions): VideoPlan {
@@ -377,11 +390,25 @@ function planVideo(project: Project, options: ExportVideoOptions): VideoPlan {
   const duration = isFinitePositive(project.duration) ? project.duration : 0;
   const totalFrames = Math.max(1, Math.round(duration * fps));
   const quality = clamp01(options.quality ?? 0.85, 0.85);
-  const frameQuality = clamp01(options.quality ?? 0.92, 0.92);
   const base = makeBaseName(options.fileName);
   const format = options.format;
+  // Для GIF качество управляет палитрой/дизерингом, а JPEG-кадры держим чище,
+  // чтобы артефакты сжатия не превращались в «шум» палитры и огромный файл.
+  const frameQuality = format === 'gif' ? Math.max(0.82, quality) : clamp01(options.quality ?? 0.92, 0.92);
   const ext: VideoPlan['ext'] = format === 'mp4' ? 'mp4' : format === 'webm' ? 'webm' : 'gif';
-  return { format, ext, width, height, fps, quality, frameQuality, duration, totalFrames, base };
+  return {
+    format,
+    ext,
+    width,
+    height,
+    fps,
+    quality,
+    frameQuality,
+    duration,
+    totalFrames,
+    base,
+    savePath: options.savePath,
+  };
 }
 
 async function exportVideoInTauri(
@@ -391,33 +418,34 @@ async function exportVideoInTauri(
   signal?: AbortSignal,
 ): Promise<ExportResult> {
   const { format, ext, width, height, fps, quality, frameQuality, totalFrames, base } = plan;
+  const { invoke } = await import('@tauri-apps/api/core');
+  let path: string;
+  if (plan.savePath && plan.savePath.trim()) {
+    path = ensureExtension(plan.savePath.trim(), ext);
+  } else {
+    const { save } = await import('@tauri-apps/plugin-dialog');
+    const dialogInfo =
+      format === 'mp4'
+        ? { title: 'Экспорт видео MP4', name: 'Видео MP4' }
+        : format === 'webm'
+          ? { title: 'Экспорт видео WebM', name: 'Видео WebM' }
+          : { title: 'Экспорт анимации GIF', name: 'Анимация GIF' };
 
-  const [core, dialog] = await Promise.all([
-    import('@tauri-apps/api/core'),
-    import('@tauri-apps/plugin-dialog'),
-  ]);
-
-  const dialogInfo =
-    format === 'mp4'
-      ? { title: 'Экспорт видео MP4', name: 'Видео MP4' }
-      : format === 'webm'
-        ? { title: 'Экспорт видео WebM', name: 'Видео WebM' }
-        : { title: 'Экспорт анимации GIF', name: 'Анимация GIF' };
-
-  const chosen = await dialog.save({
-    title: dialogInfo.title,
-    defaultPath: `${base}.${ext}`,
-    filters: [{ name: dialogInfo.name, extensions: [ext] }],
-  });
-  if (!chosen || typeof chosen !== 'string' || !chosen.trim()) {
-    throw new ExportCancelledError();
+    const chosen = await save({
+      title: dialogInfo.title,
+      defaultPath: `${base}.${ext}`,
+      filters: [{ name: dialogInfo.name, extensions: [ext] }],
+    });
+    if (!chosen || typeof chosen !== 'string' || !chosen.trim()) {
+      throw new ExportCancelledError();
+    }
+    path = ensureExtension(chosen, ext);
   }
-  const path = ensureExtension(chosen, ext);
 
   if (signal?.aborted) throw new ExportCancelledError();
 
   const jobId = makeJobId();
-  await core.invoke('video_begin', { jobId, width, height });
+  await invoke('video_begin', { jobId, width, height });
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -425,7 +453,7 @@ async function exportVideoInTauri(
   const ctx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d');
   if (!ctx) {
     try {
-      await core.invoke('video_cancel', { jobId });
+      await invoke('video_cancel', { jobId });
     } catch {
       /* noop */
     }
@@ -445,7 +473,7 @@ async function exportVideoInTauri(
 
       const blob = await canvasToBlob(canvas, 'image/jpeg', frameQuality);
       const jpegBase64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
-      await core.invoke('video_push_frame', { jobId, jpegBase64 });
+      await invoke('video_push_frame', { jobId, jpegBase64 });
 
       report({
         phase: 'rendering',
@@ -466,7 +494,7 @@ async function exportVideoInTauri(
     }, 250);
 
     try {
-      await core.invoke('video_finish', {
+      await invoke('video_finish', {
         jobId,
         outputPath: path,
         format,
@@ -484,7 +512,7 @@ async function exportVideoInTauri(
   } catch (err) {
     if (!finished) {
       try {
-        await core.invoke('video_cancel', { jobId });
+        await invoke('video_cancel', { jobId });
       } catch {
         /* noop */
       }

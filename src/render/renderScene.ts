@@ -248,10 +248,11 @@ function getImageEntry(url: string): ImageEntry {
 
     img.onload = () => {
       if (typeof img.decode === 'function') {
-        // decode() гарантирует, что кадр готов к drawImage; при отказе полагаемся на naturalWidth.
+        // decode() гарантирует, что кадр готов к drawImage; битые/обрезанные
+        // изображения не проходят проверку и рисуются как плейсхолдер.
         img.decode().then(
           () => finish(true),
-          () => finish(img.naturalWidth > 0),
+          () => finish(false),
         );
       } else {
         finish(true);
@@ -1430,6 +1431,10 @@ export async function renderScene(
             }
             if (rotated) applyCellRotation(ctx, rotation, cellX, cellY, cellW, cellH);
             drawn = drawMedia(ctx, source, srcW, srcH, cell, opacity, drawX, drawY, cellW, cellH);
+          } catch {
+            // Битый/недодекодированный кадр не должен ронять весь коллаж в пустоту:
+            // эта ячейка просто получит плейсхолдер, остальные отрисуются.
+            drawn = false;
           } finally {
             ctx.restore();
           }

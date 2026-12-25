@@ -58,10 +58,19 @@ function probeImage(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      resolve({
+      const dims = {
         width: img.naturalWidth || 1,
         height: img.naturalHeight || 1,
-      });
+      };
+      if (typeof img.decode === 'function') {
+        // decode() ловит обрезанные/битые файлы, у которых onload всё же сработал.
+        img.decode().then(
+          () => resolve(dims),
+          () => reject(new Error('image decode failed')),
+        );
+      } else {
+        resolve(dims);
+      }
     };
     img.onerror = () => reject(new Error('image load failed'));
     img.src = url;
@@ -73,9 +82,30 @@ function probeVideo(url: string): Promise<{ width: number; height: number; durat
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
+    video.playsInline = true;
+    video.setAttribute('playsinline', '');
+    // WebKitGTK (и часть других WebView) не загружает метаданные <video>,
+    // пока элемент не вставлен в DOM. Держим его невидимым и убираем после probe.
+    video.style.cssText =
+      'position:fixed;left:-10000px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;';
+    const host = document.body || document.documentElement;
+    try {
+      host.appendChild(video);
+    } catch {
+      /* noop */
+    }
     const cleanup = () => {
       video.removeAttribute('src');
-      video.load();
+      try {
+        video.load();
+      } catch {
+        /* noop */
+      }
+      try {
+        video.remove();
+      } catch {
+        /* noop */
+      }
     };
     const timer = window.setTimeout(() => {
       cleanup();
@@ -109,7 +139,9 @@ async function probeImageBlob(blob: Blob): Promise<{ url: string; width: number;
   }
 }
 
-async function probeVideoBlob(blob: Blob): Promise<{ url: string; width: number; height: number; duration: number }> {
+export async function probeVideoBlob(
+  blob: Blob,
+): Promise<{ url: string; width: number; height: number; duration: number }> {
   const url = URL.createObjectURL(blob);
   try {
     const { width, height, duration } = await probeVideo(url);
@@ -156,6 +188,69 @@ async function prepareVideo(raw: Blob, name: string): Promise<{ url: string; wid
   }
   const probe = await probeVideoBlob(blob);
   return { ...probe, blob };
+}
+
+function isTauriRuntime(): boolean {
+  try {
+    return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  } catch {
+    return false;
+  }
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const slice = bytes.subarray(i, Math.min(i + CHUNK, bytes.length));
+    binary += String.fromCharCode.apply(null, slice as unknown as number[]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const clean = b64.includes('base64,') ? b64.slice(b64.indexOf('base64,') + 7) : b64;
+  const binary = atob(clean.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/** Перекодирует видео в H.264 MP4 через нативный ffmpeg (только в Tauri). */
+async function transcodeVideoInTauri(blob: Blob): Promise<Blob | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (bytes.length === 0) return null;
+    const { invoke } = await import('@tauri-apps/api/core');
+    const outB64 = await invoke<string>('transcode_video_base64', {
+      inputBase64: bytesToBase64(bytes),
+    });
+    if (!outB64) return null;
+    const out = base64ToBytes(outB64);
+    if (out.length === 0) return null;
+    const buf = out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength) as ArrayBuffer;
+    return new Blob([buf], { type: 'video/mp4' });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Пробует подготовить видео для WebView; если кодек/контейнер не поддерживается
+ * (например, HEVC из Motion Photo), перекодирует через ffmpeg в H.264 MP4.
+ */
+export async function prepareVideoSmart(
+  raw: Blob,
+  name: string,
+): Promise<{ url: string; width: number; height: number; duration: number; blob: Blob }> {
+  try {
+    return await prepareVideo(raw, name);
+  } catch (firstError) {
+    const transcoded = await transcodeVideoInTauri(raw);
+    if (!transcoded) throw firstError;
+    return prepareVideo(transcoded, name);
+  }
 }
 
 /** Legacy helper kept for single-file probing. */
@@ -247,7 +342,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
       // Paired video entries are handled together with their still image.
       if ([...pairVideo.values()].some((v) => v.index === entry.index)) continue;
       try {
-        const v = await prepareVideo(entry.file, entry.file.name);
+        const v = await prepareVideoSmart(entry.file, entry.file.name);
         items.push({
           asset: {
             id: uid('media'),
@@ -272,7 +367,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
     if (paired) {
       try {
         const still = await prepareStill(entry.file, entry.file.name);
-        const motion = await prepareVideo(paired.file, paired.file.name);
+        const motion = await prepareVideoSmart(paired.file, 'motion.mp4');
         items.push({
           asset: {
             id: uid('media'),
@@ -312,7 +407,7 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
               const rawStill = new Blob([extracted.still.slice()], { type: stillType });
               const still = await prepareStill(rawStill, entry.file.name);
               const rawMotion = new Blob([extracted.motion.slice()], { type: 'video/mp4' });
-              const motion = await prepareVideo(rawMotion, 'motion.mp4');
+              const motion = await prepareVideoSmart(rawMotion, 'motion.mp4');
               items.push({
                 asset: {
                   id: uid('media'),

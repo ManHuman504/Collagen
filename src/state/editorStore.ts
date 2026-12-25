@@ -25,6 +25,7 @@ import {
   removeCellFromLayout,
 } from '../domain';
 import { prepareMediaFiles } from '../lib/media';
+import { translateNow } from '../i18n';
 import { saveMediaBlob, saveMotionBlob } from './persistence';
 import { useAnalyticsStore } from './analyticsStore';
 import { trackEvent, trackEventOnce } from '../lib/analytics';
@@ -633,15 +634,25 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const assets = items.map((i) => i.asset);
       if (assets.length > 0) {
         commitWithHistory((p) => ({ ...p, media: [...p.media, ...assets] }));
-        await Promise.allSettled(
-          items.flatMap((i) => {
-            const jobs: Promise<boolean>[] = [saveMediaBlob(i.asset.id, i.stillBlob)];
-            if (i.asset.live && i.motionBlob) jobs.push(saveMotionBlob(i.asset.id, i.motionBlob));
-            return jobs;
-          }),
-        );
+        // Сохраняем последовательно и проверяем размер: параллельные записи
+        // больших blob'ов в IndexedDB WebKitGTK иногда обрезались.
+        const failedSaves: string[] = [];
+        for (const item of items) {
+          let ok = await saveMediaBlob(item.asset.id, item.stillBlob);
+          if (ok && item.asset.live && item.motionBlob) {
+            ok = await saveMotionBlob(item.asset.id, item.motionBlob);
+          }
+          if (!ok) failedSaves.push(item.asset.name);
+        }
+        if (failedSaves.length > 0) {
+          const names = failedSaves.slice(0, 3).join(', ') + (failedSaves.length > 3 ? '…' : '');
+          get().showToast(translateNow('media.importFailed', { names }), 'error');
+        }
         for (const item of items) {
           if (item.asset.live) trackEvent('live_imported', { source: item.asset.live.source });
+        }
+        if (items.some((item) => item.asset.live) && failedSaves.length === 0) {
+          get().showToast(translateNow('media.liveImported'), 'success');
         }
       }
       return { assets, failed };

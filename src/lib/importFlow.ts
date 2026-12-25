@@ -21,7 +21,7 @@ export async function importAndPlaceFiles(
       assets.map((a) => a.id),
       targetCellId,
       point,
-      opts,
+      { appendIfFull: opts.appendIfFull !== false },
     );
   }
   return assets;
