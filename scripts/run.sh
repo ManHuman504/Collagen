@@ -2,18 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN_RELEASE="src-tauri/target/release/collagen"
-BIN_DEBUG="src-tauri/target/debug/collagen"
+BIN="${KOLLAGEN_BIN:-src-tauri/target/release/collagen}"
 
-if [ -x "$BIN_RELEASE" ] && [ "${KOLLAGEN_DEBUG:-0}" != "1" ]; then
-  BIN="$BIN_RELEASE"
-elif [ -x "$BIN_DEBUG" ]; then
-  BIN="$BIN_DEBUG"
-else
-  echo "Сборка «Коллагена» не найдена."
+if [ ! -x "$BIN" ]; then
+  echo "Сборка «Коллагена» не найдена: $BIN"
   echo "Соберите приложение:"
-  echo "  npm run build"
-  echo "  cargo build --release --manifest-path src-tauri/Cargo.toml"
+  echo "  npm run build:app"
   echo "затем запустите: npm run app"
   exit 1
 fi

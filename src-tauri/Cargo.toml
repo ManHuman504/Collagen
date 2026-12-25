@@ -10,6 +10,10 @@ rust-version = "1.77.2"
 name = "collagen_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Включает встраивание frontendDist в бинарник (нужно для standalone-запуска без dev-сервера).
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

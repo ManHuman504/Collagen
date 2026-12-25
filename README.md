@@ -74,17 +74,21 @@ npm run dev
 ### Настольное приложение
 ```bash
 npm install
-npm run build
-cargo build --release --manifest-path src-tauri/Cargo.toml
+npm run build:app   # vite build + cargo build --release с встроенным фронтендом
 npm run app
 ```
-`npm run app` запускает `scripts/run.sh`: он выбирает release/debug-бинарник и на Wayland автоматически включает XWayland/программный рендер WebKitGTK, если DMA-BUF не работает. Переопределить можно переменными `KOLLAGEN_NATIVE_WAYLAND=1`, `GDK_BACKEND`, `WEBKIT_DISABLE_DMABUF_RENDERER`.
+`npm run app` запускает `scripts/run.sh`: он запускает собранный release-бинарник и на Wayland автоматически включает XWayland/программный рендер WebKitGTK, если DMA-BUF не работает. Переопределить можно переменными `KOLLAGEN_BIN`, `KOLLAGEN_NATIVE_WAYLAND=1`, `GDK_BACKEND`, `WEBKIT_DISABLE_DMABUF_RENDERER`.
 
-Альтернатива для разработки:
+Важно: при ручной сборке без Tauri CLI фронтенд встраивается только с feature `custom-protocol` (она уже прописана в `npm run build:app`):
+```bash
+cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
+```
+
+Альтернатива для разработки (использует Vite dev-сервер):
 ```bash
 npm run tauri dev
 ```
-(в некоторых окружениях с исчерпанным лимитом inotify `tauri dev/build` может падать с `TooManyOpenFiles` — тогда используйте `vite` + `cargo build` напрямую, как выше).
+(в некоторых окружениях с исчерпанным лимитом inotify `tauri dev/build` может падать с `TooManyOpenFiles` — тогда используйте `npm run build:app && npm run app`, как выше).
 
 ### Тесты и проверки
 ```bash
