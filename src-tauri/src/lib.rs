@@ -1,0 +1,484 @@
+//! Нативный бэкенд приложения «Коллаген».
+//!
+//! Отвечает за две вещи:
+//! * `save_binary_file` — атомарно сохраняет бинарные данные (PNG/JPEG/PDF), полученные из webview в base64.
+//! * `video_*` — принимает JPEG-кадры от Canvas, складывает их во временную папку и кодирует ролик
+//!   системным `ffmpeg` (MP4/H.264, WebM/VP9, GIF с собственной палитрой).
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use tauri::State;
+
+/// Общее состояние экспорта видео: активные задания.
+#[derive(Default)]
+struct ExportState {
+    jobs: Mutex<HashMap<String, VideoJob>>,
+}
+
+#[derive(Clone)]
+struct VideoJob {
+    /// Временная папка с JPEG-кадрами `frame_000000.jpg`, `frame_000001.jpg`, ...
+    dir: PathBuf,
+    /// Сколько кадров уже принято.
+    count: u32,
+    #[allow(dead_code)]
+    width: u32,
+    #[allow(dead_code)]
+    height: u32,
+}
+
+/// Корень временных папок экспорта: `<tmp>/kollagen-export/<job_id>`.
+fn export_root() -> PathBuf {
+    std::env::temp_dir().join("kollagen-export")
+}
+
+fn sanitize_job_id(job_id: &str) -> Result<&str, String> {
+    if job_id.is_empty()
+        || job_id.len() > 128
+        || !job_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Некорректный идентификатор задания экспорта".to_string());
+    }
+    Ok(job_id)
+}
+
+fn remove_dir_if_exists(dir: &Path) {
+    if dir.exists() {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Декодирует base64 (на всякий случай принимает и `data:image/jpeg;base64,...`).
+fn decode_base64(data: &str) -> Result<Vec<u8>, String> {
+    let payload = match data.find("base64,") {
+        Some(idx) => &data[idx + "base64,".len()..],
+        None => data,
+    };
+    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("Пустые данные изображения".to_string());
+    }
+    BASE64
+        .decode(cleaned.as_bytes())
+        .map_err(|e| format!("Некорректные base64-данные: {e}"))
+}
+
+/// Сохраняет файл (PNG, JPEG, PDF), переданный из webview в base64.
+///
+/// Имя аргументов на стороне JS: `{ path, base64Data }`.
+#[tauri::command]
+fn save_binary_file(path: String, base64_data: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Не указан путь для сохранения файла".to_string());
+    }
+    let bytes = decode_base64(&base64_data)?;
+    let target = PathBuf::from(&path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Не удалось создать папку «{}»: {e}",
+                    parent.to_string_lossy()
+                )
+            })?;
+        }
+    }
+    fs::write(&target, &bytes).map_err(|e| {
+        format!(
+            "Не удалось сохранить файл «{}»: {e}",
+            target.to_string_lossy()
+        )
+    })?;
+    Ok(())
+}
+
+/// Проверяет, что `ffmpeg` доступен в PATH.
+fn ensure_ffmpeg() -> Result<(), String> {
+    match Command::new("ffmpeg")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "FFmpeg недоступен (код завершения {:?}). Установите ffmpeg и добавьте его в PATH.",
+            status.code()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
+            "FFmpeg не найден. Установите ffmpeg и добавьте его в PATH, чтобы экспортировать видео."
+                .to_string(),
+        ),
+        Err(e) => Err(format!("Не удалось запустить ffmpeg: {e}")),
+    }
+}
+
+/// Начинает задание видеоэкспорта: создаёт чистую временную папку для кадров.
+#[tauri::command]
+fn video_begin(
+    job_id: String,
+    width: u32,
+    height: u32,
+    state: State<'_, ExportState>,
+) -> Result<(), String> {
+    let id = sanitize_job_id(&job_id)?.to_owned();
+    if width == 0 || height == 0 {
+        return Err("Некорректный размер видео".to_string());
+    }
+    ensure_ffmpeg()?;
+
+    let dir = export_root().join(&id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|e| format!("Не удалось очистить временную папку: {e}"))?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+
+    let mut jobs = state
+        .jobs
+        .lock()
+        .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+    jobs.insert(
+        job_id,
+        VideoJob {
+            dir,
+            count: 0,
+            width,
+            height,
+        },
+    );
+    Ok(())
+}
+
+/// Принимает очередной JPEG-кадр (base64) и пишет его как `frame_{count:06}.jpg`.
+/// Возвращает количество принятых кадров.
+#[tauri::command]
+fn video_push_frame(
+    job_id: String,
+    jpeg_base64: String,
+    state: State<'_, ExportState>,
+) -> Result<u32, String> {
+    let bytes = decode_base64(&jpeg_base64)?;
+    if bytes.is_empty() {
+        return Err("Пустой кадр видео".to_string());
+    }
+
+    let mut jobs = state
+        .jobs
+        .lock()
+        .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+    let job = jobs
+        .get_mut(&job_id)
+        .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?;
+
+    let frame_path = job.dir.join(format!("frame_{:06}.jpg", job.count));
+    fs::write(&frame_path, &bytes)
+        .map_err(|e| format!("Не удалось записать кадр {}: {e}", job.count))?;
+    job.count += 1;
+    Ok(job.count)
+}
+
+/// Собирает аргументы `ffmpeg` для выбранного формата.
+///
+/// `input_pattern` — путь с `%06d` (например `/tmp/kollagen-export/job/frame_%06d.jpg`).
+fn ffmpeg_args(
+    format: &str,
+    fps: u32,
+    quality: f64,
+    input_pattern: &str,
+    output_path: &str,
+) -> Result<Vec<String>, String> {
+    if fps == 0 {
+        return Err("Некорректная частота кадров".to_string());
+    }
+    let q = if quality.is_finite() {
+        quality.clamp(0.0, 1.0)
+    } else {
+        0.85
+    };
+    let fmt = format.trim().to_ascii_lowercase();
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-framerate".into(),
+        fps.to_string(),
+        "-start_number".into(),
+        "0".into(),
+        "-i".into(),
+        input_pattern.to_string(),
+    ];
+
+    match fmt.as_str() {
+        "mp4" => {
+            // quality 0.85 → CRF 17; диапазон 16..32 (меньше = лучше).
+            let crf = ((34.0 - q * 20.0).round() as i32).clamp(16, 32);
+            args.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "medium",
+                    "-crf",
+                    &crf.to_string(),
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-movflags",
+                    "+faststart",
+                    "-an",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
+        "webm" => {
+            // quality 0.85 → CRF 23; диапазон 18..40 (меньше = лучше).
+            let crf = ((40.0 - q * 20.0).round() as i32).clamp(18, 40);
+            args.extend(
+                [
+                    "-c:v",
+                    "libvpx-vp9",
+                    "-b:v",
+                    "0",
+                    "-crf",
+                    &crf.to_string(),
+                    "-row-mt",
+                    "1",
+                    "-cpu-used",
+                    "2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
+        "gif" => {
+            args.extend(
+                [
+                    "-vf",
+                    "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a",
+                    "-loop",
+                    "0",
+                ]
+                .iter()
+                .map(|s| s.to_string()),
+            );
+        }
+        other => {
+            return Err(format!("Неподдерживаемый формат видео: {other}"));
+        }
+    }
+
+    args.push(output_path.to_string());
+    Ok(args)
+}
+
+/// Собственно кодирование: запускает ffmpeg в блокирующем пуле и проверяет результат.
+async fn encode_video(
+    job: &VideoJob,
+    output_path: &str,
+    format: &str,
+    fps: u32,
+    quality: f64,
+) -> Result<(), String> {
+    if job.count == 0 {
+        return Err("Не отрисовано ни одного кадра видео".to_string());
+    }
+    if output_path.trim().is_empty() {
+        return Err("Не указан путь сохранения видео".to_string());
+    }
+
+    let out = PathBuf::from(output_path);
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Не удалось создать папку «{}»: {e}",
+                    parent.to_string_lossy()
+                )
+            })?;
+        }
+    }
+    // Убираем возможный старый файл, чтобы не принять его за результат.
+    if out.exists() {
+        let _ = fs::remove_file(&out);
+    }
+
+    let pattern = job.dir.join("frame_%06d.jpg");
+    let pattern_str = pattern.to_string_lossy().to_string();
+    let args = ffmpeg_args(format, fps, quality, &pattern_str, output_path)?;
+
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        Command::new("ffmpeg")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+    })
+    .await
+    .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))?;
+
+    let output = match output {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("FFmpeg не найден. Установите ffmpeg и добавьте его в PATH, чтобы экспортировать видео.".to_string());
+        }
+        Err(e) => return Err(format!("Не удалось запустить ffmpeg: {e}")),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+        let detail: String = if stderr.is_empty() {
+            format!("код завершения {:?}", output.status.code())
+        } else {
+            let truncated: String = stderr.chars().take(2000).collect();
+            if stderr.chars().count() > 2000 {
+                format!("{truncated}…")
+            } else {
+                truncated
+            }
+        };
+        return Err(format!("Ошибка кодирования видео (ffmpeg): {detail}"));
+    }
+
+    match fs::metadata(&out) {
+        Ok(meta) if meta.len() > 0 => Ok(()),
+        Ok(_) => Err("ffmpeg завершился успешно, но итоговый файл пуст".to_string()),
+        Err(_) => Err("ffmpeg завершился успешно, но итоговый файл не был создан".to_string()),
+    }
+}
+
+/// Завершает задание: кодирует накопленные кадры в итоговый файл и убирает временную папку.
+#[tauri::command]
+async fn video_finish(
+    job_id: String,
+    output_path: String,
+    format: String,
+    fps: u32,
+    quality: f64,
+    state: State<'_, ExportState>,
+) -> Result<(), String> {
+    let job = {
+        let jobs = state
+            .jobs
+            .lock()
+            .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+        jobs.get(&job_id)
+            .cloned()
+            .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
+    };
+
+    let result = encode_video(&job, &output_path, &format, fps, quality).await;
+
+    // Временные кадры и запись о задании удаляем в любом случае.
+    remove_dir_if_exists(&job.dir);
+    if let Ok(mut jobs) = state.jobs.lock() {
+        jobs.remove(&job_id);
+    }
+    result
+}
+
+/// Отменяет задание: удаляет временные кадры и запись о задании.
+#[tauri::command]
+fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), String> {
+    let removed = {
+        let mut jobs = state
+            .jobs
+            .lock()
+            .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+        jobs.remove(&job_id)
+    };
+    match removed {
+        Some(job) => remove_dir_if_exists(&job.dir),
+        None => {
+            // Задания может не быть в памяти — всё равно подчистим папку, если id корректен.
+            if let Ok(id) = sanitize_job_id(&job_id) {
+                remove_dir_if_exists(&export_root().join(id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Точка входа приложения.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(ExportState::default())
+        .invoke_handler(tauri::generate_handler![
+            save_binary_file,
+            video_begin,
+            video_push_frame,
+            video_finish,
+            video_cancel
+        ])
+        .run(tauri::generate_context!())
+        .expect("ошибка при запуске приложения «Коллаген»");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_plain_and_data_url_base64() {
+        // "abc" → "YWJj"
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        assert_eq!(
+            decode_base64("data:image/jpeg;base64,YWJ j").unwrap(),
+            b"abc"
+        );
+        assert!(decode_base64("").is_err());
+        assert!(decode_base64("!!!").is_err());
+    }
+
+    #[test]
+    fn rejects_traversal_job_ids() {
+        assert!(sanitize_job_id("job-1_abc").is_ok());
+        assert!(sanitize_job_id("../evil").is_err());
+        assert!(sanitize_job_id("").is_err());
+    }
+
+    #[test]
+    fn builds_mp4_args_with_expected_crf() {
+        let args = ffmpeg_args("mp4", 30, 0.85, "/tmp/frame_%06d.jpg", "/tmp/out.mp4").unwrap();
+        let joined = args.join(" ");
+        assert!(joined.contains("-framerate 30"));
+        assert!(joined.contains("-c:v libx264"));
+        assert!(joined.contains("-crf 17"));
+        assert!(joined.contains("-pix_fmt yuv420p"));
+        assert!(joined.contains("-movflags +faststart"));
+        assert!(joined.ends_with("/tmp/out.mp4"));
+    }
+
+    #[test]
+    fn builds_webm_and_gif_args() {
+        let webm = ffmpeg_args("webm", 24, 0.85, "/tmp/frame_%06d.jpg", "/tmp/out.webm")
+            .unwrap()
+            .join(" ");
+        assert!(webm.contains("-c:v libvpx-vp9"));
+        assert!(webm.contains("-crf 23"));
+        assert!(webm.contains("-row-mt 1"));
+
+        let gif = ffmpeg_args("gif", 15, 0.5, "/tmp/frame_%06d.jpg", "/tmp/out.gif")
+            .unwrap()
+            .join(" ");
+        assert!(gif.contains("palettegen=max_colors=256"));
+        assert!(gif.contains("-loop 0"));
+
+        assert!(ffmpeg_args("avi", 30, 0.5, "a", "b").is_err());
+    }
+}

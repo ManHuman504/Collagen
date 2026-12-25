@@ -1,0 +1,859 @@
+import { uid } from './defaults';
+import type { CellLayout, ID, PresetId, ShapeKind, ShapeSpec } from './types';
+
+/** Default gap and margin, expressed as a fraction of the canvas' shorter side. */
+const BASE_GAP = 0.016;
+const BASE_MARGIN = 0.045;
+
+export const PRESETS: { id: PresetId; labelKey: string }[] = [
+  { id: 'auto', labelKey: 'preset.auto' },
+  { id: 'grid', labelKey: 'preset.grid' },
+  { id: 'bento', labelKey: 'preset.bento' },
+  { id: 'hero', labelKey: 'preset.hero' },
+  { id: 'mosaic', labelKey: 'preset.mosaic' },
+  { id: 'stairs', labelKey: 'preset.stairs' },
+  { id: 'cinema', labelKey: 'preset.cinema' },
+  { id: 'strip', labelKey: 'preset.strip' },
+  { id: 'organic', labelKey: 'preset.organic' },
+];
+
+// ---------------------------------------------------------------------------
+// Internal geometry helpers
+// ---------------------------------------------------------------------------
+
+interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+type Rect = Box;
+
+/**
+ * Pixel-proportional working space: the shorter side of the canvas is 1 unit,
+ * so a gap/margin of 0.045 is the same physical distance horizontally and vertically.
+ * Boxes are generated there and normalized (x/W, y/H) once at the end.
+ */
+interface Ctx {
+  W: number;
+  H: number;
+  R: Rect;
+  gap: number;
+  aspect: number;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function normAspect(aspect: number): number {
+  if (!Number.isFinite(aspect) || aspect <= 0) return 1;
+  return clamp(aspect, 0.25, 5);
+}
+
+function makeCtx(aspect: number, opts?: { gap?: number; margin?: number }): Ctx {
+  const a = normAspect(aspect);
+  const W = a >= 1 ? a : 1;
+  const H = a >= 1 ? 1 : 1 / a;
+  const marginRaw = opts?.margin ?? BASE_MARGIN;
+  const gapRaw = opts?.gap ?? BASE_GAP;
+  const margin = clamp(Number.isFinite(marginRaw) ? marginRaw : BASE_MARGIN, 0, 0.3);
+  const gap = clamp(Number.isFinite(gapRaw) ? gapRaw : BASE_GAP, 0, 0.08);
+  const R: Rect = { x: margin, y: margin, w: W - margin * 2, h: H - margin * 2 };
+  return { W, H, R, gap, aspect: a };
+}
+
+function cloneShape(s: ShapeSpec): ShapeSpec {
+  const out: ShapeSpec = { kind: s.kind };
+  if (s.radius !== undefined) out.radius = s.radius;
+  if (s.path !== undefined) out.path = s.path;
+  if (s.viewBox !== undefined) out.viewBox = [s.viewBox[0], s.viewBox[1], s.viewBox[2], s.viewBox[3]];
+  return out;
+}
+
+interface GridPick {
+  cols: number;
+  rows: number;
+  cost: number;
+}
+
+/**
+ * Picks cols x rows for `n` items so cells stay close to `targetAspect`
+ * while avoiding empty slots. The last row may be partial (flex-stretched).
+ */
+function chooseGrid(R: Rect, n: number, gap: number, targetAspect: number): GridPick | null {
+  if (n <= 0) return null;
+  let best: GridPick | null = null;
+  for (let cols = 1; cols <= n; cols++) {
+    const rows = Math.ceil(n / cols);
+    const cw = (R.w - gap * (cols - 1)) / cols;
+    const ch = (R.h - gap * (rows - 1)) / rows;
+    if (cw <= 1e-9 || ch <= 1e-9) continue;
+    const empty = cols * rows - n;
+    const cost = Math.abs(Math.log(cw / ch / targetAspect)) + (empty / n) * 0.35;
+    if (!best || cost < best.cost - 1e-12) best = { cols, rows, cost };
+  }
+  return best;
+}
+
+/** Rows top-to-bottom; an incomplete last row is stretched across the full width. */
+function gridBoxes(R: Rect, n: number, gap: number, targetAspect = 1): Box[] {
+  if (n <= 0) return [];
+  let g = gap;
+  let pick = chooseGrid(R, n, g, targetAspect);
+  if (!pick) {
+    // Extremely large count: shrink gaps so the grid still fits.
+    g = Math.min(gap, Math.min(R.w, R.h) / (2 * n + 2));
+    pick = chooseGrid(R, n, g, targetAspect) ?? { cols: 1, rows: n, cost: 0 };
+  }
+  const { cols, rows } = pick;
+  const cw = (R.w - g * (cols - 1)) / cols;
+  const ch = (R.h - g * (rows - 1)) / rows;
+  const out: Box[] = [];
+  for (let r = 0; r < rows; r++) {
+    const y = R.y + r * (ch + g);
+    const remaining = n - r * cols;
+    const inRow = Math.min(cols, remaining);
+    const flex = r === rows - 1 && inRow < cols;
+    const cellW = flex ? (R.w - g * (inRow - 1)) / inRow : cw;
+    for (let c = 0; c < inRow; c++) {
+      out.push({ x: R.x + c * (cellW + g), y, w: cellW, h: ch });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: grid
+// ---------------------------------------------------------------------------
+
+// grid uses gridBoxes directly.
+
+// ---------------------------------------------------------------------------
+// Preset: hero — one large feature cell, the rest in an adaptive grid
+// ---------------------------------------------------------------------------
+
+function heroBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap, aspect } = ctx;
+  if (n === 1) return [R];
+  const rest = n - 1;
+  const share = rest === 1 ? 0.64 : rest <= 3 ? 0.6 : rest <= 7 ? 0.58 : 0.56;
+  if (aspect >= 1) {
+    // Wide/square canvas: hero on the left.
+    const available = R.w - gap;
+    const hw = available * share;
+    const hero: Box = { x: R.x, y: R.y, w: hw, h: R.h };
+    const tail: Rect = { x: R.x + hw + gap, y: R.y, w: available - hw, h: R.h };
+    return [hero, ...gridBoxes(tail, rest, gap)];
+  }
+  // Tall canvas: hero on top.
+  const available = R.h - gap;
+  const hh = available * share;
+  const hero: Box = { x: R.x, y: R.y, w: R.w, h: hh };
+  const tail: Rect = { x: R.x, y: R.y + hh + gap, w: R.w, h: available - hh };
+  return [hero, ...gridBoxes(tail, rest, gap)];
+}
+
+// ---------------------------------------------------------------------------
+// Preset: bento — asymmetric tiles on a merged unit grid
+// ---------------------------------------------------------------------------
+
+interface Tile {
+  c0: number;
+  r0: number;
+  cs: number;
+  rs: number;
+}
+
+function boxesFromTiles(R: Rect, gap: number, C: number, Rr: number, tiles: Tile[]): Box[] {
+  const colW = (R.w - gap * (C - 1)) / C;
+  const rowH = (R.h - gap * (Rr - 1)) / Rr;
+  const xs: number[] = [];
+  for (let c = 0; c < C; c++) xs.push(R.x + c * (colW + gap));
+  const ys: number[] = [];
+  for (let r = 0; r < Rr; r++) ys.push(R.y + r * (rowH + gap));
+  return tiles.map((t) => ({
+    x: xs[t.c0]!,
+    y: ys[t.r0]!,
+    w: colW * t.cs + gap * (t.cs - 1),
+    h: rowH * t.rs + gap * (t.rs - 1),
+  }));
+}
+
+function mergeableTiles(a: Tile, b: Tile): { tile: Tile; horizontal: boolean } | null {
+  if (a.r0 === b.r0 && a.rs === b.rs) {
+    if (a.c0 + a.cs === b.c0) {
+      return { tile: { c0: a.c0, r0: a.r0, cs: a.cs + b.cs, rs: a.rs }, horizontal: true };
+    }
+    if (b.c0 + b.cs === a.c0) {
+      return { tile: { c0: b.c0, r0: a.r0, cs: a.cs + b.cs, rs: a.rs }, horizontal: true };
+    }
+  }
+  if (a.c0 === b.c0 && a.cs === b.cs) {
+    if (a.r0 + a.rs === b.r0) {
+      return { tile: { c0: a.c0, r0: a.r0, cs: a.cs, rs: a.rs + b.rs }, horizontal: false };
+    }
+    if (b.r0 + b.rs === a.r0) {
+      return { tile: { c0: a.c0, r0: b.r0, cs: a.cs, rs: a.rs + b.rs }, horizontal: false };
+    }
+  }
+  return null;
+}
+
+function bentoBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap, aspect } = ctx;
+  if (n === 1) return [R];
+
+  // Two and three cells use explicit, well-balanced compositions.
+  if (n === 2) {
+    if (aspect >= 1) {
+      const available = R.w - gap;
+      const w1 = available * 0.75;
+      return [
+        { x: R.x, y: R.y, w: w1, h: R.h },
+        { x: R.x + w1 + gap, y: R.y, w: available - w1, h: R.h },
+      ];
+    }
+    const available = R.h - gap;
+    const h1 = available * 0.75;
+    return [
+      { x: R.x, y: R.y, w: R.w, h: h1 },
+      { x: R.x, y: R.y + h1 + gap, w: R.w, h: available - h1 },
+    ];
+  }
+  if (n === 3) {
+    if (aspect >= 1) {
+      return boxesFromTiles(R, gap, 3, 2, [
+        { c0: 0, r0: 0, cs: 2, rs: 2 },
+        { c0: 2, r0: 0, cs: 1, rs: 1 },
+        { c0: 2, r0: 1, cs: 1, rs: 1 },
+      ]);
+    }
+    return boxesFromTiles(R, gap, 2, 3, [
+      { c0: 0, r0: 0, cs: 2, rs: 2 },
+      { c0: 0, r0: 2, cs: 1, rs: 1 },
+      { c0: 1, r0: 2, cs: 1, rs: 1 },
+    ]);
+  }
+
+  // Pick a unit grid that has a few spare units to merge into larger tiles.
+  const maxExtra = Math.max(5, Math.floor(n * 0.72));
+  const maxDim = Math.ceil(Math.sqrt(n + maxExtra)) + 2;
+  let best: { C: number; Rr: number; cost: number } | null = null;
+  for (let C = 2; C <= maxDim; C++) {
+    for (let Rr = 2; Rr <= maxDim; Rr++) {
+      const units = C * Rr;
+      const extra = units - n;
+      // Require at least 3 spare units so a 2x2 feature tile (or equivalent) can form.
+      if (extra < 3 || extra > maxExtra) continue;
+      const cw = (R.w - gap * (C - 1)) / C;
+      const ch = (R.h - gap * (Rr - 1)) / Rr;
+      if (cw <= 1e-6 || ch <= 1e-6) continue;
+      const cost = Math.abs(Math.log(cw / ch)) + (extra / n) * 0.4;
+      if (!best || cost < best.cost - 1e-12) best = { C, Rr, cost };
+    }
+  }
+  if (!best) return gridBoxes(R, n, gap);
+  const { C, Rr } = best;
+  const units = C * Rr;
+  let mergesLeft = units - n;
+
+  // Choose a rectangular feature block in the top-left corner.
+  let hc = 1;
+  let hr = 1;
+  let bestHeroScore = Infinity;
+  for (let ch = 1; ch <= C; ch++) {
+    for (let rh = 1; rh <= Rr; rh++) {
+      const cost = ch * rh - 1;
+      if (cost > mergesLeft) continue;
+      if (ch === C || rh === Rr) continue; // keep the hero inside the grid, not a full band
+      if (units - ch * rh < n - 1) continue; // room for one unit per remaining cell
+      if (ch === 1 && rh === 1) continue;
+      const areaFrac = (ch * rh) / units;
+      let score = Math.abs(areaFrac - 0.34) * 4;
+      if (ch === 1 || rh === 1) score += 0.5;
+      score += Math.abs(Math.log(ch / rh / Math.max(aspect, 0.25))) * 0.12;
+      if (aspect >= 1 && ch < rh) score += 0.04;
+      if (aspect < 1 && ch > rh) score += 0.04;
+      if (score < bestHeroScore - 1e-12) {
+        bestHeroScore = score;
+        hc = ch;
+        hr = rh;
+      }
+    }
+  }
+
+  const tiles: Tile[] = [{ c0: 0, r0: 0, cs: hc, rs: hr }];
+  for (let r = 0; r < Rr; r++) {
+    for (let c = 0; c < C; c++) {
+      if (c < hc && r < hr) continue;
+      tiles.push({ c0: c, r0: r, cs: 1, rs: 1 });
+    }
+  }
+  mergesLeft -= hc * hr - 1;
+
+  // Spread remaining merges into medium dominoes (never growing the hero).
+  const preferHorizontal = aspect >= 1;
+  let guard = 0;
+  while (mergesLeft > 0 && guard++ < 5000) {
+    let bestI = -1;
+    let bestJ = -1;
+    let bestScore = -Infinity;
+    let bestTile: Tile | null = null;
+    for (let i = 1; i < tiles.length; i++) {
+      for (let j = i + 1; j < tiles.length; j++) {
+        const m = mergeableTiles(tiles[i]!, tiles[j]!);
+        if (!m) continue;
+        const ai = tiles[i]!.cs * tiles[i]!.rs;
+        const aj = tiles[j]!.cs * tiles[j]!.rs;
+        const area = m.tile.cs * m.tile.rs;
+        let score = 0;
+        if (ai === 1 && aj === 1) score += 2;
+        if (area === 2) score += 1;
+        if (m.horizontal === preferHorizontal) score += 0.6;
+        score -= Math.max(ai, aj) * 0.35;
+        if (score > bestScore + 1e-12) {
+          bestScore = score;
+          bestI = i;
+          bestJ = j;
+          bestTile = m.tile;
+        }
+      }
+    }
+    if (bestI < 0 || !bestTile) break;
+    tiles.splice(bestJ, 1);
+    tiles.splice(bestI, 1, bestTile);
+    tiles.sort((a, b) => a.r0 - b.r0 || a.c0 - b.c0 || a.rs - b.rs || a.cs - b.cs);
+    mergesLeft--;
+  }
+  if (tiles.length !== n) return gridBoxes(R, n, gap);
+  return boxesFromTiles(R, gap, C, Rr, tiles);
+}
+
+// ---------------------------------------------------------------------------
+// Preset: mosaic — recursive split of the largest tile, with small accents
+// ---------------------------------------------------------------------------
+
+function mosaicBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap } = ctx;
+  if (n === 1) return [R];
+  const rects: Box[] = [R];
+  const ratios = [0.618, 0.382, 0.58, 0.42, 0.64, 0.36, 0.54, 0.46];
+  let k = 0;
+  while (rects.length < n) {
+    // Normally split the largest tile…
+    let targetIdx = 0;
+    for (let i = 1; i < rects.length; i++) {
+      if (rects[i]!.w * rects[i]!.h > rects[targetIdx]!.w * rects[targetIdx]!.h) targetIdx = i;
+    }
+    // …but every third cut carve a smaller tile for real size variety.
+    if (k >= 2 && k % 3 === 2) {
+      let minIdx = 0;
+      for (let i = 1; i < rects.length; i++) {
+        if (rects[i]!.w * rects[i]!.h < rects[minIdx]!.w * rects[minIdx]!.h) minIdx = i;
+      }
+      const minArea = rects[minIdx]!.w * rects[minIdx]!.h;
+      if (minArea > R.w * R.h * 0.055) targetIdx = minIdx;
+    }
+    const r = rects[targetIdx]!;
+    const ratio = ratios[k % ratios.length]!;
+    let a: Box;
+    let b: Box;
+    if (r.w >= r.h) {
+      const g = Math.min(gap, r.w * 0.2);
+      const w1 = (r.w - g) * ratio;
+      const w2 = r.w - g - w1;
+      a = { x: r.x, y: r.y, w: w1, h: r.h };
+      b = { x: r.x + w1 + g, y: r.y, w: w2, h: r.h };
+    } else {
+      const g = Math.min(gap, r.h * 0.2);
+      const h1 = (r.h - g) * ratio;
+      const h2 = r.h - g - h1;
+      a = { x: r.x, y: r.y, w: r.w, h: h1 };
+      b = { x: r.x, y: r.y + h1 + g, w: r.w, h: h2 };
+    }
+    rects.splice(targetIdx, 1, a, b);
+    k++;
+  }
+  return rects;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: stairs — stepped cascade of bars
+// ---------------------------------------------------------------------------
+
+function stairsBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap, aspect } = ctx;
+  if (n === 1) return [R];
+  // Landscape/square: vertical columns anchored to the bottom, heights rising left→right.
+  // Portrait: horizontal rows anchored to the left, widths rising top→bottom.
+  const vertical = aspect < 1;
+  const maxSteps = aspect >= 1.45 || aspect <= 0.8 ? 6 : 5;
+  const steps = Math.min(n, maxSteps);
+  const counts = new Array<number>(steps).fill(Math.floor(n / steps));
+  const extra = n % steps;
+  for (let i = 0; i < extra; i++) counts[steps - 1 - i] = counts[steps - 1 - i]! + 1;
+
+  const MIN_FRAC = 0.36;
+  const boxes: Box[] = [];
+  if (!vertical) {
+    const colGap = Math.min(gap, R.w / (2 * steps));
+    const colW = (R.w - colGap * (steps - 1)) / steps;
+    for (let i = 0; i < steps; i++) {
+      const frac = MIN_FRAC + (1 - MIN_FRAC) * ((i + 1) / steps);
+      const colH = R.h * frac;
+      const x = R.x + i * (colW + colGap);
+      const k = counts[i]!;
+      const stackGap = Math.min(gap, colH / (2 * k));
+      const ch = (colH - stackGap * (k - 1)) / k;
+      const top = R.y + R.h - colH;
+      for (let j = 0; j < k; j++) {
+        boxes.push({ x, y: top + j * (ch + stackGap), w: colW, h: ch });
+      }
+    }
+  } else {
+    const rowGap = Math.min(gap, R.h / (2 * steps));
+    const rowH = (R.h - rowGap * (steps - 1)) / steps;
+    for (let i = 0; i < steps; i++) {
+      const frac = MIN_FRAC + (1 - MIN_FRAC) * ((i + 1) / steps);
+      const rowW = R.w * frac;
+      const y = R.y + i * (rowH + rowGap);
+      const k = counts[i]!;
+      const stackGap = Math.min(gap, rowW / (2 * k));
+      const cw = (rowW - stackGap * (k - 1)) / k;
+      for (let j = 0; j < k; j++) {
+        boxes.push({ x: R.x + j * (cw + stackGap), y, w: cw, h: rowH });
+      }
+    }
+  }
+  return boxes;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: cinema — wide horizontal frames of varying size
+// ---------------------------------------------------------------------------
+
+const CINEMA_ROW_WEIGHTS = [1.1, 0.86, 1.0, 0.92, 1.06, 0.88];
+const CINEMA_FRAME_WEIGHTS = [1.12, 0.9, 1.02, 0.88];
+
+function cinemaCounts(n: number, rows: number): number[] {
+  const base = Math.floor(n / rows);
+  const extra = n % rows;
+  const counts = new Array<number>(rows).fill(base);
+  for (let i = 0; i < extra; i++) {
+    const idx = Math.min(rows - 1, Math.floor((i * rows) / extra));
+    counts[idx] = counts[idx]! + 1;
+  }
+  return counts;
+}
+
+function cinemaBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap } = ctx;
+  if (n === 1) return [R];
+  const TARGET = 2.6; // desirable frame width/height ratio (≈ cinemascope)
+  const geomAspect = R.w / R.h;
+  const rowLimit = Math.min(n, Math.ceil(Math.sqrt(n)) * 2 + 6);
+  let bestRows = 1;
+  let bestCost = Infinity;
+  let bestCounts = [n];
+  for (let rows = 1; rows <= rowLimit; rows++) {
+    const counts = cinemaCounts(n, rows);
+    let cost = 0;
+    for (let i = 0; i < rows; i++) {
+      const cellAspect = (geomAspect * rows) / counts[i]!;
+      cost += Math.abs(Math.log(cellAspect / TARGET));
+    }
+    cost /= rows;
+    if (cost < bestCost - 1e-9) {
+      bestCost = cost;
+      bestRows = rows;
+      bestCounts = counts;
+    }
+  }
+  const rows = bestRows;
+  // Uneven row heights and per-row frame widths keep the strips lively ("frames of different sizes").
+  const rowGap = Math.min(gap, R.h / (2 * rows));
+  const rowWeights = new Array<number>(rows);
+  let sumRow = 0;
+  for (let r = 0; r < rows; r++) {
+    rowWeights[r] = CINEMA_ROW_WEIGHTS[r % CINEMA_ROW_WEIGHTS.length]!;
+    sumRow += rowWeights[r]!;
+  }
+  const availH = R.h - rowGap * (rows - 1);
+  const rowH: number[] = [];
+  const rowY: number[] = [];
+  let y = R.y;
+  for (let r = 0; r < rows; r++) {
+    const h = (rowWeights[r]! / sumRow) * availH;
+    rowH.push(h);
+    rowY.push(y);
+    y += h + rowGap;
+  }
+
+  const out: Box[] = [];
+  for (let r = 0; r < rows; r++) {
+    const count = bestCounts[r]!;
+    const colGap = Math.min(gap, R.w / (2 * count));
+    const availW = R.w - colGap * (count - 1);
+    const weights = new Array<number>(count);
+    let sumW = 0;
+    for (let c = 0; c < count; c++) {
+      weights[c] = CINEMA_FRAME_WEIGHTS[(c + r) % CINEMA_FRAME_WEIGHTS.length]!;
+      sumW += weights[c]!;
+    }
+    let x = R.x;
+    for (let c = 0; c < count; c++) {
+      const w = (weights[c]! / sumW) * availW;
+      out.push({ x, y: rowY[r]!, w, h: rowH[r]! });
+      x += w + colGap;
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: strip — a single film strip of frames along the long canvas side
+// ---------------------------------------------------------------------------
+
+function stripBoxes(ctx: Ctx, n: number): Box[] {
+  const { R, gap, aspect } = ctx;
+  if (n === 1) return [R];
+  const out: Box[] = [];
+  if (aspect >= 1) {
+    // Horizontal strip: portrait 9:16 frames spanning the inner width, centered vertically.
+    // Leave a little air on the cross axis even for 2–3 cells so the strip never reads as a grid.
+    const g = Math.min(gap, R.w / (2 * n));
+    const fw = (R.w - g * (n - 1)) / n;
+    const fh = Math.min(R.h * 0.88, fw / 0.5625);
+    const y = R.y + (R.h - fh) / 2;
+    for (let i = 0; i < n; i++) out.push({ x: R.x + i * (fw + g), y, w: fw, h: fh });
+  } else {
+    // Vertical strip: landscape frames stacked down the inner height, centered horizontally.
+    const g = Math.min(gap, R.h / (2 * n));
+    const fh = (R.h - g * (n - 1)) / n;
+    const fw = Math.min(R.w * 0.88, fh * 1.6);
+    const x = R.x + (R.w - fw) / 2;
+    for (let i = 0; i < n; i++) out.push({ x, y: R.y + i * (fh + g), w: fw, h: fh });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Preset: organic — playful shapes on a gently irregular grid
+// ---------------------------------------------------------------------------
+
+const ORGANIC_KINDS: ShapeKind[] = ['ellipse', 'arch', 'pill', 'heart', 'star', 'blob'];
+const COL_WEIGHTS = [1.07, 0.95, 1.02, 0.94, 1.05, 0.97, 1.03, 0.93];
+const ROW_WEIGHTS = [0.96, 1.06, 0.94, 1.04, 0.98, 1.05, 0.95];
+
+function organicLayout(ctx: Ctx, n: number): { boxes: Box[]; shapes: ShapeSpec[] } {
+  const { R, gap } = ctx;
+  if (n === 1) return { boxes: [R], shapes: [{ kind: 'ellipse' }] };
+  let g = gap;
+  let pick = chooseGrid(R, n, g, 1);
+  if (!pick) {
+    g = Math.min(gap, Math.min(R.w, R.h) / (2 * n + 2));
+    pick = chooseGrid(R, n, g, 1) ?? { cols: 1, rows: n, cost: 0 };
+  }
+  const { cols, rows } = pick;
+
+  const cw = new Array<number>(cols);
+  let sumC = 0;
+  for (let c = 0; c < cols; c++) {
+    cw[c] = COL_WEIGHTS[c % COL_WEIGHTS.length]!;
+    sumC += cw[c]!;
+  }
+  const availW = R.w - g * (cols - 1);
+  for (let c = 0; c < cols; c++) cw[c] = (cw[c]! / sumC) * availW;
+
+  const rh = new Array<number>(rows);
+  let sumR = 0;
+  for (let r = 0; r < rows; r++) {
+    rh[r] = ROW_WEIGHTS[r % ROW_WEIGHTS.length]!;
+    sumR += rh[r]!;
+  }
+  const availH = R.h - g * (rows - 1);
+  for (let r = 0; r < rows; r++) rh[r] = (rh[r]! / sumR) * availH;
+
+  const colX: number[] = [];
+  let curX = R.x;
+  for (let c = 0; c < cols; c++) {
+    colX.push(curX);
+    curX += cw[c]! + g;
+  }
+  const rowY: number[] = [];
+  let curY = R.y;
+  for (let r = 0; r < rows; r++) {
+    rowY.push(curY);
+    curY += rh[r]! + g;
+  }
+
+  const boxes: Box[] = [];
+  const shapes: ShapeSpec[] = [];
+  const rowShift = cols % ORGANIC_KINDS.length === 0 ? 1 : 0;
+  let index = 0;
+  for (let r = 0; r < rows; r++) {
+    const remaining = n - r * cols;
+    const inRow = Math.min(cols, remaining);
+    const flex = r === rows - 1 && inRow < cols;
+    const flexW = flex ? (R.w - g * (inRow - 1)) / inRow : 0;
+    for (let c = 0; c < inRow; c++) {
+      const x = flex ? R.x + c * (flexW + g) : colX[c]!;
+      const w = flex ? flexW : cw[c]!;
+      boxes.push({ x, y: rowY[r]!, w, h: rh[r]! });
+      shapes.push({ kind: ORGANIC_KINDS[(index + r * rowShift) % ORGANIC_KINDS.length]! });
+      index++;
+    }
+  }
+  return { boxes, shapes };
+}
+
+// ---------------------------------------------------------------------------
+// Auto preset selection (deterministic, based on count and aspect)
+// ---------------------------------------------------------------------------
+
+function isPrime(n: number): boolean {
+  if (n < 2) return false;
+  for (let i = 2; i * i <= n; i++) if (n % i === 0) return false;
+  return true;
+}
+
+function resolveAutoPreset(n: number, aspect: number): Exclude<PresetId, 'auto'> {
+  if (n <= 2) return 'hero';
+  if (n <= 4) return 'bento';
+  if (n <= 6) return aspect >= 1.5 ? 'bento' : 'mosaic';
+  if (isPrime(n)) return aspect >= 1.45 && n >= 11 ? 'stairs' : 'grid';
+  if (aspect >= 1.45) return 'cinema';
+  if (aspect <= 0.8) return n % 3 === 0 ? 'bento' : 'mosaic';
+  return n % 4 === 0 ? 'bento' : 'mosaic';
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+function nextCellId(used: Set<ID>): ID {
+  for (let i = 0; i < 64; i++) {
+    const id = uid('cell');
+    if (!used.has(id)) {
+      used.add(id);
+      return id;
+    }
+  }
+  let id = uid('cell');
+  let k = 0;
+  while (used.has(id)) {
+    id = `${uid('cell')}_${k++}`;
+  }
+  used.add(id);
+  return id;
+}
+
+function toCells(boxes: Box[], ctx: Ctx, shapeFor: (index: number) => ShapeSpec): CellLayout[] {
+  const used = new Set<ID>();
+  const out: CellLayout[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    const x = clamp(b.x / ctx.W, 0, 1);
+    const y = clamp(b.y / ctx.H, 0, 1);
+    const w = Math.max(0, Math.min(b.w / ctx.W, 1 - x));
+    const h = Math.max(0, Math.min(b.h / ctx.H, 1 - y));
+    out.push({
+      cellId: nextCellId(used),
+      x,
+      y,
+      w,
+      h,
+      shape: cloneShape(shapeFor(i)),
+      opacity: 1,
+    });
+  }
+  return out;
+}
+
+/**
+ * Generates a fresh layout for `presetId`.
+ * - `count` is clamped to >= 1.
+ * - `aspect` is canvas width / height.
+ * - Cells are normalized to 0..1, stay inside the canvas, do not overlap (bounding boxes),
+ *   and use visually uniform gaps/margins (fractions of the shorter canvas side).
+ */
+export function generateLayout(
+  presetId: PresetId,
+  count: number,
+  aspect: number,
+  opts?: { gap?: number; margin?: number },
+): CellLayout[] {
+  const n = Math.max(1, Math.floor(Number.isFinite(count) ? count : 1));
+  const ctx = makeCtx(aspect, opts);
+  const resolved: Exclude<PresetId, 'auto'> =
+    presetId === 'auto' ? resolveAutoPreset(n, ctx.aspect) : presetId;
+
+  if (resolved === 'organic') {
+    const { boxes, shapes } = organicLayout(ctx, n);
+    return toCells(boxes, ctx, (i) => shapes[i] ?? { kind: 'ellipse' });
+  }
+
+  let boxes: Box[];
+  let shape: ShapeSpec;
+  switch (resolved) {
+    case 'grid':
+      boxes = gridBoxes(ctx.R, n, ctx.gap);
+      shape = { kind: 'round', radius: 0.055 };
+      break;
+    case 'bento':
+      boxes = bentoBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.058 };
+      break;
+    case 'hero':
+      boxes = heroBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.055 };
+      break;
+    case 'mosaic':
+      boxes = mosaicBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.05 };
+      break;
+    case 'stairs':
+      boxes = stairsBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.055 };
+      break;
+    case 'cinema':
+      boxes = cinemaBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.036 };
+      break;
+    case 'strip':
+      boxes = stripBoxes(ctx, n);
+      shape = { kind: 'round', radius: 0.036 };
+      break;
+    default:
+      boxes = gridBoxes(ctx.R, n, ctx.gap);
+      shape = { kind: 'round', radius: 0.055 };
+  }
+  return toCells(boxes, ctx, () => shape);
+}
+
+function pxDims(aspect: number): { W: number; H: number } {
+  const a = normAspect(aspect);
+  return a >= 1 ? { W: a, H: 1 } : { W: 1, H: 1 / a };
+}
+
+/**
+ * Splits the preferred (or largest) cell along its longer pixel side into two cells.
+ * The original cell keeps its id, media and z-position; the new cell is appended on top.
+ * `aspect` is the canvas width / height and is used to compare physical cell sides.
+ * Returns a new array; the input is not mutated.
+ */
+export function addCellToLayout(
+  cells: CellLayout[],
+  newCellId: string,
+  preferredCellId?: string,
+  aspect = 1,
+): CellLayout[] {
+  const { W, H } = pxDims(aspect);
+  if (cells.length === 0) {
+    const m = BASE_MARGIN;
+    return [
+      {
+        cellId: newCellId,
+        x: m / W,
+        y: m / H,
+        w: 1 - (2 * m) / W,
+        h: 1 - (2 * m) / H,
+        shape: { kind: 'round', radius: 0.055 },
+        opacity: 1,
+      },
+    ];
+  }
+
+  let targetIdx = -1;
+  if (preferredCellId !== undefined) {
+    targetIdx = cells.findIndex((c) => c.cellId === preferredCellId);
+  }
+  if (targetIdx < 0) {
+    // Largest pixel area; w*h is proportional to pixel area for a fixed canvas.
+    let bestArea = -Infinity;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i]!;
+      const area = Math.max(0, c.w) * Math.max(0, c.h);
+      if (area > bestArea) {
+        bestArea = area;
+        targetIdx = i;
+      }
+    }
+  }
+  const target = cells[targetIdx]!;
+  const pxW = Math.max(0, target.w) * W;
+  const pxH = Math.max(0, target.h) * H;
+
+  let first: CellLayout;
+  let second: CellLayout;
+  if (pxW >= pxH) {
+    // Cut across the longer (horizontal) dimension → two side-by-side cells.
+    const gapPx = Math.min(BASE_GAP, pxW * 0.25);
+    const gx = gapPx / W;
+    const avail = Math.max(0, target.w - gx);
+    const half = avail / 2;
+    first = { ...target, shape: cloneShape(target.shape), x: target.x, w: half };
+    second = {
+      cellId: newCellId,
+      x: target.x + half + gx,
+      y: target.y,
+      w: half,
+      h: target.h,
+      shape: cloneShape(target.shape),
+      opacity: target.opacity,
+    };
+  } else {
+    const gapPx = Math.min(BASE_GAP, pxH * 0.25);
+    const gy = gapPx / H;
+    const avail = Math.max(0, target.h - gy);
+    const half = avail / 2;
+    first = { ...target, shape: cloneShape(target.shape), y: target.y, h: half };
+    second = {
+      cellId: newCellId,
+      x: target.x,
+      y: target.y + half + gy,
+      w: target.w,
+      h: half,
+      shape: cloneShape(target.shape),
+      opacity: target.opacity,
+    };
+  }
+
+  const out: CellLayout[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    if (i === targetIdx) {
+      out.push(first);
+    } else {
+      const c = cells[i]!;
+      out.push({ ...c, shape: cloneShape(c.shape) });
+    }
+  }
+  out.push(second);
+  return out;
+}
+
+/**
+ * Removes the given cell (or the last one when `cellId` is omitted) without reflowing
+ * the remaining cells — the freed area simply stays empty. Never mutates the input;
+ * returns a copy when the cell is not found.
+ */
+export function removeCellFromLayout(cells: CellLayout[], cellId?: string, aspect = 1): CellLayout[] {
+  void aspect;
+  const copy = (): CellLayout[] => cells.map((c) => ({ ...c, shape: cloneShape(c.shape) }));
+  if (cells.length === 0) return [];
+  let idx = cells.length - 1;
+  if (cellId !== undefined) {
+    const found = cells.findIndex((c) => c.cellId === cellId);
+    if (found < 0) return copy();
+    idx = found;
+  }
+  const out: CellLayout[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    if (i === idx) continue;
+    const c = cells[i]!;
+    out.push({ ...c, shape: cloneShape(c.shape) });
+  }
+  return out;
+}
