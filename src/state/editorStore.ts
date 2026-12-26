@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type {
   CellLayout,
   CropState,
+  FillMode,
   LayoutKey,
   MediaAsset,
   MediaKey,
@@ -151,6 +152,8 @@ interface EditorState {
 
   // Crop
   updateCropLive: (cellId: string, crop: CropState) => void;
+  /** Дискретная смена режима заполнения: в Motion создаёт/обновляет медиа-ключ на playhead. */
+  setCellFillMode: (cellId: string, mode: FillMode) => void;
   resetCrop: (cellId: string) => void;
 
   // Timeline
@@ -1089,6 +1092,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const s = get();
       if (!s.project.cells[cellId]?.mediaId) return;
       applyLive((p) => putCrop(p, cellId, crop, s.mode, s.playhead));
+    },
+
+    setCellFillMode: (cellId, fillMode) => {
+      const s = get();
+      if (!s.project.cells[cellId]?.mediaId) return;
+      const cur = evaluateCrop(s.project, cellId, s.mode === 'motion' ? s.playhead : 0);
+      if ((cur.mode ?? 'cover') === fillMode) return;
+      applyLiveWithHistory((p) =>
+        putCrop(p, cellId, { ...cur, mode: fillMode }, s.mode, s.playhead),
+      );
     },
 
     resetCrop: (cellId) => {

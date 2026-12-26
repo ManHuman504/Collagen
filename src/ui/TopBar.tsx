@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUpFromLine,
   Check,
@@ -25,6 +26,7 @@ import { resolveKeybindings, formatBinding } from '../lib/keybindings';
 import { useSaveStatus, clearMediaStore } from '../state/persistence';
 import { useContentModals } from '../state/contentStore';
 import { openDonate } from '../lib/support';
+import { DONATE_URL } from '../config';
 import { LogoMark } from './Logo';
 import { FormatPill } from './FormatPill';
 
@@ -61,6 +63,7 @@ export function TopBar() {
   const openPrivacy = useContentModals((s) => s.openPrivacy);
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [confirmNewOpen, setConfirmNewOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [draft, setDraft] = useState(projectName);
   const [tauri] = useState(isTauri);
@@ -131,6 +134,21 @@ export function TopBar() {
     setEditingName(false);
   };
 
+  useEffect(() => {
+    if (!confirmNewOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConfirmNewOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmNewOpen]);
+
+  const startNewProject = () => {
+    setConfirmNewOpen(false);
+    useEditorStore.getState().resetProject();
+    void clearMediaStore();
+  };
+
   const handleNew = () => {
     setMenuOpen(false);
     const project = useEditorStore.getState().project;
@@ -139,9 +157,11 @@ export function TopBar() {
       project.layoutKeys.length > 1 ||
       project.layoutKeys.some((k) => k.cells.length > 0) ||
       !!project.name;
-    if (dirty && !window.confirm(t('newProject.confirm'))) return;
-    useEditorStore.getState().resetProject();
-    void clearMediaStore();
+    if (dirty) {
+      setConfirmNewOpen(true);
+      return;
+    }
+    startNewProject();
   };
 
   const winAction = async (action: 'minimize' | 'toggle' | 'close') => {
@@ -159,6 +179,7 @@ export function TopBar() {
   const inputCh = Math.min(34, Math.max(10, displayName.length + 1));
 
   return (
+    <>
     <header
       className="topbar"
       data-tauri-drag-region
@@ -212,20 +233,24 @@ export function TopBar() {
                 <Settings2 size={16} />
                 <span>{t('menu.preferences')}</span>
               </button>
-              <div className="menu-divider" />
-              <button
-                type="button"
-                className="menu-item"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  openDonate();
-                }}
-              >
-                <Heart size={16} />
-                <span>{t('menu.support')}</span>
-                <ExternalLink size={12} className="menu-item-trailing" />
-              </button>
+              {DONATE_URL && (
+                <>
+                  <div className="menu-divider" />
+                  <button
+                    type="button"
+                    className="menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      openDonate();
+                    }}
+                  >
+                    <Heart size={16} />
+                    <span>{t('menu.support')}</span>
+                    <ExternalLink size={12} className="menu-item-trailing" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="menu-item"
@@ -398,5 +423,45 @@ export function TopBar() {
         )}
       </div>
     </header>
+    {confirmNewOpen &&
+      createPortal(
+        <div
+          className="modal-backdrop"
+          onPointerDown={(e) => {
+            if (e.target === e.currentTarget) setConfirmNewOpen(false);
+          }}
+        >
+          <div
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-new-title"
+          >
+            <div className="confirm-modal-body">
+              <span className="confirm-modal-icon">
+                <Plus size={18} />
+              </span>
+              <div>
+                <h3 id="confirm-new-title">{t('newProject.title')}</h3>
+                <p>{t('newProject.confirm')}</p>
+              </div>
+            </div>
+            <div className="confirm-modal-actions">
+              <button
+                type="button"
+                className="btn-soft"
+                onClick={() => setConfirmNewOpen(false)}
+              >
+                {t('action.cancel')}
+              </button>
+              <button type="button" className="btn-primary" onClick={startNewProject}>
+                {t('newProject.action')}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }

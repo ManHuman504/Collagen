@@ -263,6 +263,17 @@ export function CanvasStage() {
     [scene.cells, project.cells, project.media],
   );
 
+  const hasLiveCells = useMemo(
+    () =>
+      scene.cells.some((c) => {
+        const meta = project.cells[c.cellId];
+        const asset = meta?.mediaId ? project.media.find((m) => m.id === meta.mediaId) : null;
+        return !!asset?.live?.videoUrl;
+      }),
+    [scene.cells, project.cells, project.media],
+  );
+  const needsRealtimeLoop = hasGifCells || (hasLiveCells && mode === 'still');
+
   const frameAspect = project.frameAspect > 0 ? project.frameAspect : 1;
 
   useEffect(() => {
@@ -387,6 +398,7 @@ export function CanvasStage() {
     bh: number,
     session: number,
     playingFrame: boolean,
+    liveRealtime = false,
   ): (() => Promise<void>) => {
     return async () => {
       const off = offscreenRef.current ?? (offscreenRef.current = document.createElement('canvas'));
@@ -394,7 +406,11 @@ export function CanvasStage() {
       if (off.height !== bh) off.height = bh;
       const octx = off.getContext('2d');
       if (!octx) return;
-      await renderScene(octx, p, sc, bw, bh, { preview: true, playing: playingFrame });
+      await renderScene(octx, p, sc, bw, bh, {
+        preview: true,
+        playing: playingFrame,
+        liveRealtime,
+      });
       if (session !== renderSeq.current) return;
       const canvas = canvasRef.current;
       if (!canvas) return;
@@ -442,12 +458,12 @@ export function CanvasStage() {
     }
     const bw = Math.max(1, Math.round(displayW * scale));
     const bh = Math.max(1, Math.round(displayH * scale));
-    latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
+    latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still');
     pumpRender();
-    // Imperative re-render hook for animated GIFs: advances frames at ~30 fps
+    // Imperative re-render hook for animated GIF/Live Photo: advances frames at ~30 fps
     // without triggering React re-renders of the whole stage.
     previewRenderRef.current = () => {
-      latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false);
+      latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still');
       pumpRender();
     };
     return () => {
@@ -455,10 +471,11 @@ export function CanvasStage() {
     };
   }, [project, scene, displayW, displayH, videoNudge, playing, mode, interacting]);
 
-  // While the canvas contains GIF cells (still mode or paused Motion), keep re-rendering
-  // so their frames animate in real time. During Motion playback the playback loop does it.
+  // While the canvas contains GIF / Live Photo cells in still mode (or GIF in paused Motion),
+  // keep re-rendering so their frames animate in real time. During Motion playback the
+  // playback loop does it.
   useEffect(() => {
-    if (!hasGifCells || (playing && mode === 'motion')) return;
+    if (!needsRealtimeLoop || (playing && mode === 'motion')) return;
     let raf = 0;
     let last = 0;
     const tick = (now: number) => {
@@ -470,7 +487,7 @@ export function CanvasStage() {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [hasGifCells, playing, mode]);
+  }, [needsRealtimeLoop, playing, mode]);
 
   // Imperative playback loop: reads the current playhead directly from the store and
   // renders frames without React re-renders or overlay DOM work.
@@ -487,7 +504,7 @@ export function CanvasStage() {
       const st = useEditorStore.getState();
       if (st.mode !== 'motion' || !st.playing) return;
       const sc = evaluateScene(st.project, st.playhead);
-      latestJobRef.current = makeFrameJob(st.project, sc, bw, bh, session, true);
+      latestJobRef.current = makeFrameJob(st.project, sc, bw, bh, session, true, false);
       pumpRender();
       raf = requestAnimationFrame(tick);
     };
@@ -979,6 +996,23 @@ export function CanvasStage() {
     setZoom(z);
     if (z === 1) setPan({ x: 0, y: 0 });
   };
+
+  // Ctrl + колесо мыши — зум холста (как в графических редакторах).
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      // В режиме кадрирования Ctrl+колесо над ячейкой зумит саму ячейку (см. crop wheel zoom).
+      if (useEditorStore.getState().cropCellId) return;
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      changeZoom(zoom * factor);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoom]);
 
   const selectedSet = useMemo(() => new Set(selectedCellIds), [selectedCellIds]);
   const cropActive = !!cropCellId && cellsDisplay.some((c) => c.cell.cellId === cropCellId);

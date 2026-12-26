@@ -49,6 +49,7 @@ export function Inspector() {
   const replaceCellMedia = useEditorStore((s) => s.replaceCellMedia);
   const removeMediaFromCell = useEditorStore((s) => s.removeMediaFromCell);
   const updateCropLive = useEditorStore((s) => s.updateCropLive);
+  const setCellFillMode = useEditorStore((s) => s.setCellFillMode);
   const resetCrop = useEditorStore((s) => s.resetCrop);
   const updateCellShape = useEditorStore((s) => s.updateCellShape);
   const updateCellShapeLive = useEditorStore((s) => s.updateCellShapeLive);
@@ -221,7 +222,7 @@ export function Inspector() {
                       key={m.id}
                       type="button"
                       className={currentMode === m.id ? 'is-active' : ''}
-                      onClick={() => setCropField({ mode: m.id })}
+                      onClick={() => setCellFillMode(cellId, m.id)}
                     >
                       {t(m.labelKey)}
                     </button>

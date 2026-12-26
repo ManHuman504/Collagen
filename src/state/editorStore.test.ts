@@ -63,6 +63,27 @@ describe('editor store', () => {
     expect(store().project.layoutKeys[0].cells).toHaveLength(4);
   });
 
+  it('sets fill mode as a media key at playhead in Motion and directly in Still', () => {
+    store().autoLayoutWithMedia(['m1']);
+    const cellId = store().project.layoutKeys[0].cells[0].cellId;
+
+    store().setMode('motion');
+    store().setPlayhead(2);
+    store().setCellFillMode(cellId, 'contain');
+    const keys = store().project.mediaKeys[cellId] ?? [];
+    expect(keys).toHaveLength(2);
+    expect(evaluateCrop(store().project, cellId, 0).mode).toBe('cover');
+    expect(evaluateCrop(store().project, cellId, 2).mode).toBe('contain');
+    // Undo убирает ключ заполнения.
+    store().undo();
+    expect((store().project.mediaKeys[cellId] ?? []).length).toBe(0);
+
+    store().setMode('still');
+    store().setCellFillMode(cellId, 'stretch');
+    expect(evaluateCrop(store().project, cellId, 0).mode).toBe('stretch');
+    expect(store().project.cells[cellId].crop.mode).toBe('stretch');
+  });
+
   it('auto-keys layout changes at a non-key time in motion mode', () => {
     store().autoLayoutWithMedia(['m1', 'm2', 'm3', 'm4']);
     store().setMode('motion');

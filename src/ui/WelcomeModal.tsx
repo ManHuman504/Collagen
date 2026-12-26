@@ -1,6 +1,6 @@
 import { ArrowUpRight, Heart, ShieldCheck, Sparkles } from 'lucide-react';
 import { useT } from '../i18n';
-import { APP_VERSION } from '../config';
+import { APP_VERSION, DONATE_URL } from '../config';
 import { useAnalyticsStore } from '../state/analyticsStore';
 import { useContentModals } from '../state/contentStore';
 import { openDonate } from '../lib/support';
@@ -39,17 +39,19 @@ function WelcomeInner() {
             <Sparkles size={15} />
             <span>{t('welcome.whatsNew')}</span>
           </button>
-          <button
-            type="button"
-            className="btn-soft"
-            onClick={() => {
-              openDonate();
-            }}
-          >
-            <Heart size={15} />
-            <span>{t('welcome.support')}</span>
-            <ArrowUpRight size={13} />
-          </button>
+          {DONATE_URL && (
+            <button
+              type="button"
+              className="btn-soft"
+              onClick={() => {
+                openDonate();
+              }}
+            >
+              <Heart size={15} />
+              <span>{t('welcome.support')}</span>
+              <ArrowUpRight size={13} />
+            </button>
+          )}
         </div>
 
         <section className="welcome-consent" aria-labelledby="welcome-consent-title">

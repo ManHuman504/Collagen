@@ -38,6 +38,7 @@ import {
   resetAnalyticsIdentity,
 } from '../lib/analytics';
 import { openDonate } from '../lib/support';
+import { DONATE_URL } from '../config';
 import { LogoMark } from './Logo';
 
 export function PreferencesModal() {
@@ -178,11 +179,13 @@ function PreferencesInner() {
               </button>
             ))}
             <div className="prefs-nav-spacer" />
-            <button type="button" className="prefs-support-btn" onClick={openDonate}>
-              <Heart size={15} />
-              <span>{t('prefs.support')}</span>
-              <ExternalLink size={12} />
-            </button>
+            {DONATE_URL && (
+              <button type="button" className="prefs-support-btn" onClick={openDonate}>
+                <Heart size={15} />
+                <span>{t('prefs.support')}</span>
+                <ExternalLink size={12} />
+              </button>
+            )}
           </nav>
 
           <div className="prefs-content">
@@ -422,15 +425,17 @@ function PreferencesInner() {
                     <Sparkles size={15} />
                     <span>{t('menu.whatsNew')}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn-soft about-link"
-                    onClick={openDonate}
-                  >
-                    <Heart size={15} />
-                    <span>{t('menu.support')}</span>
-                    <ExternalLink size={12} />
-                  </button>
+                  {DONATE_URL && (
+                    <button
+                      type="button"
+                      className="btn-soft about-link"
+                      onClick={openDonate}
+                    >
+                      <Heart size={15} />
+                      <span>{t('menu.support')}</span>
+                      <ExternalLink size={12} />
+                    </button>
+                  )}
                   <button type="button" className="btn-soft about-link" onClick={openPrivacy}>
                     <ShieldCheck size={15} />
                     <span>{t('menu.privacy')}</span>

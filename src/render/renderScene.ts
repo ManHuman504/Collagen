@@ -39,6 +39,11 @@ export interface RenderOptions {
    * экспорт — время сцены (детерминированно), превью — системные часы (анимация в реальном времени).
    */
   gifTimeMs?: number;
+  /**
+   * Превью в режиме «Кадр»: Live Photo проигрываются в реальном времени прямо в ячейке
+   * (как GIF). В экспорт и в Motion-режим этот флаг не передаётся.
+   */
+  liveRealtime?: boolean;
 }
 
 type ViewBox = [number, number, number, number];
@@ -313,8 +318,11 @@ function getVideoEntry(url: string): VideoEntry {
   video.setAttribute('preload', 'auto');
   video.setAttribute('aria-hidden', 'true');
   video.tabIndex = -1;
+  // WebKitGTK приостанавливает воспроизведение/декодирование видео, вынесенного за
+  // пределы окна или полностью скрытого (opacity:0): currentTime замирает на 0.
+  // Держим крошечный почти невидимый элемент в углу окна — тогда видео реально играет.
   video.style.cssText =
-    'position:fixed;left:-10000px;top:0;width:2px;height:2px;opacity:0;pointer-events:none;';
+    'position:fixed;right:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:0;';
 
   const entry: VideoEntry = {
     kind: 'video',
@@ -665,9 +673,10 @@ function setVideoLoop(video: HTMLVideoElement, loop: boolean): void {
   }
 }
 
-/** Ставит на паузу все кэшированные видео (паузное превью после playback). */
-function pauseAllCachedVideos(): void {
-  for (const entry of videoCache.values()) {
+/** Ставит на паузу все кэшированные видео, кроме URL из `skip` (Live Photo в realtime-превью). */
+function pauseAllCachedVideos(skip?: Set<string>): void {
+  for (const [url, entry] of videoCache) {
+    if (skip?.has(url)) continue;
     const video = entry.video;
     if (!video.paused) pauseVideo(video);
     setVideoLoop(video, false);
@@ -772,6 +781,8 @@ interface FrameSource {
 
 interface AcquireVideoParams {
   mode: RenderMode;
+  /** Live Photo в realtime-превью: играет сам по себе, без seek/синхронизации по каждому кадру. */
+  realtime?: boolean;
   /** Подсказка длительности (Live Photo: asset.live.duration важнее длительности клипа). */
   durationHint?: number;
   /** Запасные размеры кадра из ассета, если videoWidth/videoHeight ещё 0. */
@@ -828,8 +839,27 @@ async function acquireVideoFrame(
   time: number,
   params: AcquireVideoParams,
 ): Promise<FrameSource | null> {
-  const { mode, durationHint, fallbackWidth, fallbackHeight, playbackToken } = params;
+  const { mode, realtime, durationHint, fallbackWidth, fallbackHeight, playbackToken } = params;
   const video = entry.video;
+
+  if (realtime) {
+    if (entry.settled && !entry.ok) return null;
+    try {
+      video.muted = true;
+      video.playsInline = true;
+      if (video.loop !== true) video.loop = true;
+      if (video.preload !== 'auto') video.preload = 'auto';
+    } catch {
+      /* noop */
+    }
+    // Запускаем один раз и даём видео играть/зацикливаться самому: без seek на каждом кадре.
+    if (video.paused !== false) startPlayback(video);
+    if (video.readyState >= 2) {
+      const dims = videoSourceDims(video, fallbackWidth, fallbackHeight);
+      if (dims) return { source: video, width: dims.width, height: dims.height };
+    }
+    return snapshotSource(entry);
+  }
 
   if (mode === 'playing') {
     if (entry.settled && !entry.ok) return null;
@@ -1226,6 +1256,12 @@ export async function renderScene(
     opts.playing === true ? 'playing' : opts.preview === true ? 'preview' : 'export';
   const playbackToken = mode === 'playing' ? ++playbackTokenSeq : 0;
   const sceneTime = isFiniteNumber(scene.time) ? scene.time : 0;
+  // Live Photo в обычном режиме («Кадр») проигрывается в реальном времени, как GIF,
+  // чтобы её движение было видно сразу, без переключения в Motion и без нажатия Play.
+  const realtimeLive = opts.liveRealtime === true && mode === 'preview';
+  const realtimePlaybackToken = realtimeLive ? ++playbackTokenSeq : 0;
+  const realtimeSeconds =
+    (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
   // В экспорте GIF синхронизирован со временем сцены, в превью — с реальными часами.
   const gifTimeMs = isFiniteNumber(opts.gifTimeMs)
     ? opts.gifTimeMs
@@ -1292,7 +1328,14 @@ export async function renderScene(
     pruneMediaCache(activeUrls);
     // Вне playback (паузное превью и экспорт) все кэшированные видео должны стоять:
     // после остановки playback они не продолжают играть в фоне (в т.ч. live-часть при t=0).
-    if (mode !== 'playing') pauseAllCachedVideos();
+    // Исключение — Live Photo, которые в режиме «Кадр» играют в реальном времени.
+    const liveSkip = new Set<string>();
+    if (realtimeLive) {
+      for (const asset of mediaById.values()) {
+        if (asset.kind === 'image' && asset.live?.videoUrl) liveSkip.add(asset.live.videoUrl);
+      }
+    }
+    if (mode !== 'playing') pauseAllCachedVideos(liveSkip);
 
     interface DrawItem {
       cell: SceneCell;
@@ -1306,6 +1349,10 @@ export async function renderScene(
       durationHint: number | undefined;
       assetWidth: number;
       assetHeight: number;
+      /** Live Photo, проигрываемая в реальном времени в обычном превью. */
+      liveRealtime: boolean;
+      /** Статичный кадр Live Photo — показывается, пока видео ещё грузит первый кадр. */
+      stillEntry?: ImageEntry;
     }
 
     const items: DrawItem[] = [];
@@ -1323,17 +1370,19 @@ export async function renderScene(
       const cellH = cell.h * canvasH;
       if (!(cellW > 0) || !(cellH > 0)) continue;
 
-      // Live Photo (kind === 'image' + asset.live): в движении (time > 0.001) рисуем
-      // движущуюся часть как видео, в самом начале — статичный кадр.
+      // Live Photo (kind === 'image' + asset.live): в Motion (time > 0.001) и в
+      // realtime-превью «Кадра» рисуем движущуюся часть как видео; при t=0 в Motion —
+      // статичный кадр.
       const live = asset.kind === 'image' ? asset.live : undefined;
       const isLiveMotion =
         !!live &&
         typeof live.videoUrl === 'string' &&
         live.videoUrl.length > 0 &&
-        sceneTime > LIVE_STILL_EPSILON;
+        (sceneTime > LIVE_STILL_EPSILON || realtimeLive);
 
       let entry: MediaEntry;
       let durationHint: number | undefined;
+      let stillEntry: ImageEntry | undefined;
       if (asset.kind === 'video') {
         entry = getVideoEntry(asset.url);
       } else if (isGifAsset(asset)) {
@@ -1343,6 +1392,7 @@ export async function renderScene(
       } else if (isLiveMotion && live) {
         entry = getVideoEntry(live.videoUrl);
         durationHint = isFiniteNumber(live.duration) && live.duration > 0 ? live.duration : undefined;
+        if (realtimeLive) stillEntry = getImageEntry(asset.url);
       } else {
         entry = getImageEntry(asset.url);
       }
@@ -1361,9 +1411,10 @@ export async function renderScene(
         durationHint,
         assetWidth,
         assetHeight,
+        liveRealtime: realtimeLive && isLiveMotion,
+        stillEntry,
       });
     }
-
     // Холст коллажа может не совпадать с кадром (поля) — ячейки не должны вылезать за его пределы.
     const needsCanvasClip =
       canvasX > 0.01 || canvasY > 0.01 || canvasW < W - 0.01 || canvasH < H - 0.01;
@@ -1397,17 +1448,28 @@ export async function renderScene(
             }
           }
         } else {
-          const frame = await acquireVideoFrame(entry, sceneTime, {
-            mode,
-            durationHint,
-            fallbackWidth: assetWidth,
-            fallbackHeight: assetHeight,
-            playbackToken,
-          });
+          const useRealtime = item.liveRealtime;
+          const frame = await acquireVideoFrame(
+            entry,
+            useRealtime ? realtimeSeconds : sceneTime,
+            {
+              mode: useRealtime ? 'playing' : mode,
+              realtime: useRealtime,
+              durationHint,
+              fallbackWidth: assetWidth,
+              fallbackHeight: assetHeight,
+              playbackToken: useRealtime ? realtimePlaybackToken : playbackToken,
+            },
+          );
           if (frame) {
             source = frame.source;
             srcW = frame.width;
             srcH = frame.height;
+          } else if (item.stillEntry && (await waitImageReady(item.stillEntry))) {
+            // Пока видео Live Photo грузит первый кадр — показываем статичную картинку.
+            source = item.stillEntry.img;
+            srcW = item.stillEntry.img.naturalWidth;
+            srcH = item.stillEntry.img.naturalHeight;
           }
         }
 

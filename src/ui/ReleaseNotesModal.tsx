@@ -4,6 +4,7 @@ import { useT } from '../i18n';
 import { RELEASES } from '../content/releaseNotes';
 import { useContentModals } from '../state/contentStore';
 import { openDonate } from '../lib/support';
+import { DONATE_URL } from '../config';
 
 function formatDate(iso: string, lang: 'ru' | 'en'): string {
   try {
@@ -84,17 +85,19 @@ function ReleaseNotesInner() {
         </div>
 
         <footer className="content-modal-foot">
-          <button
-            type="button"
-            className="btn-soft"
-            onClick={() => {
-              openDonate();
-            }}
-          >
-            <Heart size={14} />
-            <span>{t('whatsNew.support')}</span>
-            <ArrowUpRight size={13} />
-          </button>
+          {DONATE_URL && (
+            <button
+              type="button"
+              className="btn-soft"
+              onClick={() => {
+                openDonate();
+              }}
+            >
+              <Heart size={14} />
+              <span>{t('whatsNew.support')}</span>
+              <ArrowUpRight size={13} />
+            </button>
+          )}
           <button type="button" className="btn-primary" onClick={close}>
             {t('action.close')}
           </button>

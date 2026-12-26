@@ -17,6 +17,8 @@ import { Inspector } from './ui/Inspector';
 import { Timeline } from './ui/Timeline';
 import { ExportDrawer } from './ui/ExportDrawer';
 import { ExportQueueBadge } from './ui/ExportQueueBadge';
+import { ImportOverlay } from './ui/ImportOverlay';
+import { useImportStatusStore } from './state/importStatusStore';
 import { PreferencesModal } from './ui/PreferencesModal';
 import { WelcomeModal } from './ui/WelcomeModal';
 import { ReleaseNotesModal } from './ui/ReleaseNotesModal';
@@ -329,11 +331,20 @@ function baseName(path: string): string {
 let recentDropClaim: { key: string; at: number } = { key: '', at: 0 };
 
 function claimDrop(paths: string[]): boolean {
-  const key = paths.map(baseName).sort().join('|');
+  const key = paths
+    .map((p) => baseName(p).normalize('NFC'))
+    .sort()
+    .join('|');
   if (!key) return false;
   const now = Date.now();
-  if (recentDropClaim.key === key && now - recentDropClaim.at < 900) return false;
+  if (recentDropClaim.key === key && now - recentDropClaim.at < 3000) return false;
   recentDropClaim = { key, at: now };
+  return true;
+}
+
+function rejectIfImportBusy(): boolean {
+  if (!useImportStatusStore.getState().active) return false;
+  useEditorStore.getState().showToast(translateNow('media.importBusy'), 'info');
   return true;
 }
 
@@ -419,6 +430,7 @@ function useGlobalFileDrop() {
       e.preventDefault();
       e.stopPropagation();
       endVisual();
+      if (rejectIfImportBusy()) return;
       if (files.length > 0) {
         if (tauri && !claimDrop(files.map((f) => f.name))) return;
         placeDroppedFiles(files, e.clientX, e.clientY);
@@ -463,6 +475,7 @@ function useGlobalFileDrop() {
             endVisual();
             const paths = p.paths || [];
             if (paths.length === 0) return;
+            if (rejectIfImportBusy()) return;
             if (!claimDrop(paths)) return;
             const pt = nativeDropClientPoint(p.position);
             void (async () => {
@@ -516,6 +529,7 @@ export default function App() {
       {mode === 'motion' && <Timeline />}
       <ExportDrawer />
       <ExportQueueBadge />
+      <ImportOverlay />
       <PreferencesModal />
       <WelcomeModal />
       <ReleaseNotesModal />

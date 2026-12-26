@@ -77,6 +77,8 @@ export const ru = {
   'prefs.support': 'Поддержать проект',
   'support.notConfigured': 'Ссылка на поддержку пока не добавлена',
   'newProject.confirm': 'Начать новый коллаж? Несохранённые изменения будут потеряны.',
+  'newProject.title': 'Новый коллаж',
+  'newProject.action': 'Начать новый',
 
   'format.frame': 'Формат кадра',
   'format.canvas': 'Формат холста',
@@ -113,7 +115,10 @@ export const ru = {
   'media.hint': 'Перетащи на холст или дважды кликни, чтобы вставить',
   'media.remove': 'Убрать из медиатеки',
   'media.importFailed': 'Не удалось открыть: {names}',
-  'media.liveImported': 'Live Photo добавлена: анимация воспроизводится в режиме «Движение»',
+  'media.liveImported': 'Live Photo добавлена: анимация воспроизводится сама и в режиме «Движение»',
+  'media.importing': 'Загрузка файлов…',
+  'media.importingHint': 'Обрабатываем и сохраняем — подождите немного',
+  'media.importBusy': 'Идёт импорт файлов — дождитесь завершения',
   'media.added': 'Добавлено файлов: {count}',
   'media.noMedia': 'Нет медиа',
 
@@ -421,6 +426,8 @@ export const en: Record<TranslationKey, string> = {
   'prefs.support': 'Support the project',
   'support.notConfigured': 'The donation link is not set yet',
   'newProject.confirm': 'Start a new collage? Unsaved changes will be lost.',
+  'newProject.title': 'New collage',
+  'newProject.action': 'Start new',
 
   'format.frame': 'Frame format',
   'format.canvas': 'Canvas format',
@@ -457,7 +464,10 @@ export const en: Record<TranslationKey, string> = {
   'media.hint': 'Drag onto the canvas, or double-click to insert',
   'media.remove': 'Remove from library',
   'media.importFailed': 'Could not open: {names}',
-  'media.liveImported': 'Live Photo added — it animates in Motion mode',
+  'media.liveImported': 'Live Photo added — it animates in the cell and in Motion mode',
+  'media.importing': 'Loading files…',
+  'media.importingHint': 'Processing and saving — please wait a moment',
+  'media.importBusy': 'File import is in progress — please wait for it to finish',
   'media.added': 'Files added: {count}',
   'media.noMedia': 'No media',
 
