@@ -1,15 +1,15 @@
 # Сборка Flatpak для «Коллагена»
 
-Манифест: `io.github.ManHuman504.Collagen.yml` (runtime `org.gnome.Platform//50`, SDK extensions `rust-stable` и `node22` ветки 25.08).
+Манифест: `io.github.ManHuman504.Collagen.yml` (runtime `org.gnome.Platform//51`, SDK extensions `rust-stable` и `node22` ветки 26.08).
 Зависимости фронтенда и Rust заранее сгенерированы в `node-sources.json` и `cargo-sources.json`, поэтому сборка идёт офлайн.
 
 ## Локальная сборка
 
 ```bash
 flatpak install --user -y flathub org.flatpak.Builder \
-  org.gnome.Sdk//50 org.gnome.Platform//50 \
-  org.freedesktop.Sdk.Extension.rust-stable//25.08 \
-  org.freedesktop.Sdk.Extension.node22//25.08
+  org.gnome.Sdk//51 org.gnome.Platform//51 \
+  org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+  org.freedesktop.Sdk.Extension.node22//26.08
 
 REPO="$(pwd)"
 flatpak run --user --command=sh org.flatpak.Builder -c "
@@ -58,4 +58,4 @@ python3 flatpak-cargo-generator.py src-tauri/Cargo.lock -o packaging/flatpak/car
 1. Опубликуйте исходный репозиторий (например, `https://github.com/ManHuman504/Collagen`) и создайте тег релиза.
 2. В `sources` замените `type: dir` на git-источник с URL, тегом и commit SHA. Остальные источники (`cargo-config.toml`, `node-sources.json`, `cargo-sources.json`) оставьте как есть.
 3. **App ID.** Используется `io.github.ManHuman504.Collagen` — ID привязан к GitHub-аккаунту `ManHuman504`, подтверждение домена не требуется. Для публикации в Flathub исходный репозиторий должен быть публично доступен на GitHub (например, `https://github.com/ManHuman504/Collagen`), а манифест — собираться из git-источника.
-4. Приложите скриншоты в репозитории Flathub (например, 1248×702 и 624×351), лицензия и метаданные уже в `packaging/io.github.ManHuman504.Collagen.*`.
+4. Скриншоты уже добавлены в metainfo (`packaging/screenshots/`, ссылки на raw GitHub по тегу `v0.3.0`), главный — `editor-1248x702-2.png`; лицензия и метаданные — в `packaging/io.github.ManHuman504.Collagen.*`.

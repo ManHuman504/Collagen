@@ -41,8 +41,8 @@
     <binary>collagen</binary>
   </provides>
 
-  <url type="homepage">https://github.com/ManHuman504</url>
-  <url type="bugtracker">https://github.com/ManHuman504</url>
+  <url type="homepage">https://github.com/ManHuman504/Collagen</url>
+  <url type="bugtracker">https://github.com/ManHuman504/Collagen/issues</url>
 
   <categories>
     <category>Graphics</category>
@@ -59,6 +59,30 @@
     <keyword>motion photo</keyword>
     <keyword>layout</keyword>
   </keywords>
+
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/ManHuman504/Collagen/v0.3.0/packaging/screenshots/editor-1248x702-2.png</image>
+      <caption>Collage editor with a grid layout, cell shapes and the inspector</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ManHuman504/Collagen/v0.3.0/packaging/screenshots/editor-1248x702-3.png</image>
+      <caption>Motion mode with keyframes, transitions and the timeline</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ManHuman504/Collagen/v0.3.0/packaging/screenshots/editor-1248x702-5.png</image>
+      <caption>Frame editor with a rotated photo cell and the Spotlight layout</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ManHuman504/Collagen/v0.3.0/packaging/screenshots/editor-1248x702-4.png</image>
+      <caption>Export drawer with PNG, JPEG, PDF and video formats</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/ManHuman504/Collagen/v0.3.0/packaging/screenshots/editor-1248x702.png</image>
+      <caption>Organic collage with rotated cells and rounded shapes</caption>
+    </screenshot>
+  </screenshots>
 
   <content_rating type="oars-1.1"/>
 

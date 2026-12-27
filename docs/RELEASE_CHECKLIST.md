@@ -43,5 +43,5 @@ npm run build:app
 - [ ] Опубликовать исходный код на GitHub (сейчас локальный репозиторий без remote), например `https://github.com/ManHuman504/Collagen`; в Flatpak-манифесте заменить `type: dir` на git-источник с тегом и commit SHA.
 - [ ] Проверить импорт Live Photo с реальных iPhone/Android и экспорт Motion Photo в целевых галереях (Google Photos / Samsung Gallery); Apple-пара JPG+MOV сохраняется с общим идентификатором, но её распознавание в «Фото» на iOS зависит от версии ОС и требует проверки на устройстве.
 - [ ] Проверка на чистой системе/чистом профиле: установка `.deb`, AppImage, Flatpak; запуск и экспорт MP4/WebM/GIF/Live Photo с `ffmpeg`.
-- [ ] Добавить скриншоты для Flathub (1248×702 и 624×351): базовый снимок экрана приветствия лежит в `packaging/screenshots/welcome-1248x702.png`; нужны снимки редактора с коллажем и экспорта. Команда: `bash scripts/screenshot.sh <имя.png> [--size 1248x702]`.
+- [x] Скриншоты для Flathub (5 шт., 1248×702, EN): `packaging/screenshots/editor-1248x702-*.png`; главный — `editor-1248x702-2.png` (type="default"); добавлены в metainfo ссылками на raw GitHub по тегу `v0.3.0`. Команда: `bash scripts/screenshot.sh <имя.png> [--size 1248x702]`.
 - [ ] Подписывать релизные артефакты и настроить автообновление (на будущее).

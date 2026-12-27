@@ -38,6 +38,20 @@ case "$NAME" in
 esac
 mkdir -p "$(dirname "$OUT")"
 
+# Никогда не перезаписываем существующий файл: добавляем -2, -3, ...
+if [ -e "$OUT" ]; then
+  stem="$OUT"
+  case "$OUT" in
+    *.png) stem="${OUT%.png}" ;;
+    *.PNG) stem="${OUT%.PNG}" ;;
+  esac
+  n=2
+  while [ -e "${stem}-${n}.png" ]; do
+    n=$((n + 1))
+  done
+  OUT="${stem}-${n}.png"
+fi
+
 if command -v kdotool >/dev/null 2>&1; then
   WID="$(kdotool search --class "$APP_CLASS" 2>/dev/null | head -n 1 || true)"
   if [ -z "${WID:-}" ]; then
