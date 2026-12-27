@@ -40,7 +40,9 @@ npm run build:app
 - [x] **App ID:** сменён на `io.github.ManHuman504.Collagen` (без привязки к домену); профиль перенесён в каталог нового app id.
 - [ ] Донат сейчас не добавляем: `VITE_DONATE_URL` пуст, кнопки поддержки скрыты; добавить позже при необходимости.
 - [ ] `VITE_PRIVACY_EMAIL` не задан: в политике используется GitHub-профиль разработчика (`https://github.com/ManHuman504`); при желании указать публичный email для запросов приватности — добавить и пересобрать.
-- [ ] Опубликовать исходный код на GitHub (сейчас локальный репозиторий без remote), например `https://github.com/ManHuman504/Collagen`; в Flatpak-манифесте заменить `type: dir` на git-источник с тегом и commit SHA.
+- [x] Исходный код опубликован на GitHub: `https://github.com/ManHuman504/Collagen` (public, ветка `main`, тег `v0.3.0`).
+- [x] Flatpak-манифест для Flathub (git-источник на тег `v0.3.0`, runtime `org.gnome.Platform//51`) собран и проверен локально; PR открыт: `https://github.com/flathub/flathub/pull/11802`.
+- [ ] Дождаться ревью Flathub (волонтёры); после одобрения принять приглашение в `flathub/io.github.ManHuman504.Collagen` (нужна 2FA на GitHub).
 - [ ] Проверить импорт Live Photo с реальных iPhone/Android и экспорт Motion Photo в целевых галереях (Google Photos / Samsung Gallery); Apple-пара JPG+MOV сохраняется с общим идентификатором, но её распознавание в «Фото» на iOS зависит от версии ОС и требует проверки на устройстве.
 - [ ] Проверка на чистой системе/чистом профиле: установка `.deb`, AppImage, Flatpak; запуск и экспорт MP4/WebM/GIF/Live Photo с `ffmpeg`.
 - [x] Скриншоты для Flathub (5 шт., 1248×702, EN): `packaging/screenshots/editor-1248x702-*.png`; главный — `editor-1248x702-2.png` (type="default"); добавлены в metainfo ссылками на raw GitHub по тегу `v0.3.0`. Команда: `bash scripts/screenshot.sh <имя.png> [--size 1248x702]`.
