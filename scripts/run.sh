@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN="${KOLLAGEN_BIN:-src-tauri/target/release/collagen}"
+BIN="${COLLAGEN_BIN:-src-tauri/target/release/collagen}"
 
 if [ ! -x "$BIN" ]; then
   echo "Сборка «Коллагена» не найдена: $BIN"
@@ -20,8 +20,8 @@ fi
 #
 # Если нативная отрисовка на конкретной системе всё же проблемная, можно
 # принудительно запустить через XWayland:
-#   KOLLAGEN_FORCE_X11=1 npm run app
-if [ "${KOLLAGEN_FORCE_X11:-0}" = "1" ]; then
+#   COLLAGEN_FORCE_X11=1 npm run app
+if [ "${COLLAGEN_FORCE_X11:-0}" = "1" ]; then
   export GDK_BACKEND="${GDK_BACKEND:-x11}"
   export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
   export WEBKIT_DISABLE_COMPOSITING_MODE="${WEBKIT_DISABLE_COMPOSITING_MODE:-1}"
@@ -31,7 +31,7 @@ elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
 fi
 
 # На Wayland иконка окна в панели задач берётся не из пикселей окна, а по app-id
-# (enableGTKAppId = ru.kollagen.app) из .desktop-файла и темы иконок. Без этого
+# (enableGTKAppId = io.github.ManHuman504.Collagen) из .desktop-файла и темы иконок. Без этого
 # KDE показывает вместо логотипа стандартную «W»-заглушку. Устанавливаем
 # пользовательский .desktop и иконки приложения (только при изменении).
 install_desktop_entry() {
@@ -39,7 +39,7 @@ install_desktop_entry() {
     return 0
   fi
   local data="${XDG_DATA_HOME:-$HOME/.local/share}"
-  local app_id="ru.kollagen.app"
+  local app_id="io.github.ManHuman504.Collagen"
   local bin_abs
   bin_abs="$(readlink -f "$BIN" 2>/dev/null || echo "$PWD/$BIN")"
   local bin_esc="$bin_abs"

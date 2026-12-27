@@ -1,5 +1,5 @@
 export const APP_VERSION = '0.3.0';
-export const APP_ID = 'ru.kollagen.app';
+export const APP_ID = 'io.github.ManHuman504.Collagen';
 export const APP_TITLE = 'Коллаген';
 
 const env = import.meta.env ?? {};

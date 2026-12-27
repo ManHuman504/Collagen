@@ -5,7 +5,7 @@
 # For a Flathub submission, replace the `type: dir` source below with a git source
 # pointing at the public repository and the release tag/commit, and keep the
 # generated node-sources.json / cargo-sources.json / cargo-config.toml files.
-app-id: ru.kollagen.app
+app-id: io.github.ManHuman504.Collagen
 runtime: org.gnome.Platform
 runtime-version: '50'
 sdk: org.gnome.Sdk
@@ -38,13 +38,13 @@ modules:
       - npm run build
       - cargo build --release --offline --manifest-path src-tauri/Cargo.toml --features custom-protocol
       - install -Dm755 src-tauri/target/release/collagen /app/bin/collagen
-      - install -Dm644 packaging/ru.kollagen.app.desktop /app/share/applications/ru.kollagen.app.desktop
-      - install -Dm644 packaging/ru.kollagen.app.metainfo.xml /app/share/metainfo/ru.kollagen.app.metainfo.xml
-      - install -Dm644 LICENSE /app/share/licenses/ru.kollagen.app/LICENSE
-      - install -Dm644 src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/ru.kollagen.app.png
-      - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/ru.kollagen.app.png
-      - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/ru.kollagen.app.png
-      - install -Dm644 src-tauri/icons/icon.png /app/share/icons/hicolor/512x512/apps/ru.kollagen.app.png
+      - install -Dm644 packaging/io.github.ManHuman504.Collagen.desktop /app/share/applications/io.github.ManHuman504.Collagen.desktop
+      - install -Dm644 packaging/io.github.ManHuman504.Collagen.metainfo.xml /app/share/metainfo/io.github.ManHuman504.Collagen.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/io.github.ManHuman504.Collagen/LICENSE
+      - install -Dm644 src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/io.github.ManHuman504.Collagen.png
+      - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/io.github.ManHuman504.Collagen.png
+      - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/io.github.ManHuman504.Collagen.png
+      - install -Dm644 src-tauri/icons/icon.png /app/share/icons/hicolor/512x512/apps/io.github.ManHuman504.Collagen.png
     sources:
       - type: dir
         path: ../..

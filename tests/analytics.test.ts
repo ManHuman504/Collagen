@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../src/config', () => ({
   ANALYTICS_ENDPOINT: 'https://analytics.example.test',
   APP_VERSION: '0.3.0',
-  APP_ID: 'ru.kollagen.app',
+  APP_ID: 'io.github.ManHuman504.Collagen',
   APP_TITLE: 'Коллаген',
   DONATE_URL: '',
   PRIVACY_EMAIL: '',

@@ -79,10 +79,10 @@
 
 - **Frontend:** React 19, TypeScript, Vite, Zustand, lucide-react, Manrope + Unbounded, `heic2any` (HEIC→JPEG), `gifuct-js` (GIF).
 - **Рендер:** Canvas 2D (собственный детерминированный рендерер, общий для превью и экспорта; кэш Path2D, Live/видео, поворот, fill-режимы).
-- **Backend:** Tauri 2 (Rust), `tauri-plugin-dialog`, `tauri-plugin-opener`, FFmpeg (встроенный рядом с бинарником, `KOLLAGEN_FFMPEG`, системный PATH или FFmpeg из runtime Flatpak).
+- **Backend:** Tauri 2 (Rust), `tauri-plugin-dialog`, `tauri-plugin-opener`, FFmpeg (встроенный рядом с бинарником, `COLLAGEN_FFMPEG`, системный PATH или FFmpeg из runtime Flatpak).
 - **Хранение:** IndexedDB (`collagen`: проект, медиа и Live-видео), `localStorage` (настройки, горячие клавиши, свои пресеты, состояние аналитики).
 - **Аналитика:** `analytics/` — Node.js 22 без зависимостей (JSON/JSONL, статический Command Center).
-- **Упаковка:** AppImage, `.deb`, Flatpak-манифест для Flathub (`packaging/flatpak/ru.kollagen.app.yml`).
+- **Упаковка:** AppImage, `.deb`, Flatpak-манифест для Flathub (`packaging/flatpak/io.github.ManHuman504.Collagen.yml`).
 
 ---
 
@@ -107,19 +107,28 @@ npm install
 npm run build:app   # vite build + cargo build --release --features custom-protocol
 npm run app
 ```
-`npm run app` запускает `scripts/run.sh`: на Wayland он запускает окно нативно (`GDK_BACKEND=wayland`) и устанавливает пользовательский `.desktop` с иконками для панели задач. Для принудительного X11/XWayland: `KOLLAGEN_FORCE_X11=1 npm run app`. Переопределить бинарник можно `KOLLAGEN_BIN`, путь к FFmpeg — `KOLLAGEN_FFMPEG`.
+`npm run app` запускает `scripts/run.sh`: на Wayland он запускает окно нативно (`GDK_BACKEND=wayland`) и устанавливает пользовательский `.desktop` с иконками для панели задач. Для принудительного X11/XWayland: `COLLAGEN_FORCE_X11=1 npm run app`. Переопределить бинарник можно `COLLAGEN_BIN`, путь к FFmpeg — `COLLAGEN_FFMPEG`.
 
 Важно: при ручной сборке без Tauri CLI фронтенд встраивается только с feature `custom-protocol`:
 ```bash
 cargo build --release --manifest-path src-tauri/Cargo.toml --features custom-protocol
 ```
 
+
+### Скриншоты окна
+Скриншот только окна «Коллагена» (активное окно, через Spectacle в KDE) сохраняется в `packaging/screenshots/`:
+```bash
+bash scripts/screenshot.sh editor.png                 # произвольное имя файла
+bash scripts/screenshot.sh editor-1248x702.png --size 1248x702   # размер для Flathub
+```
+Скрипт сам находит окно по app id `io.github.ManHuman504.Collagen`, поднимает его и делает снимок. Если окно не найдено — выводит ошибку.
+
 ### Пакеты
 ```bash
 npx tauri build --bundles appimage --config '{"bundle":{"externalBin":["binaries/ffmpeg"]}}'   # AppImage со статическим FFmpeg (бинарник положить в src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu)
 npx tauri build --bundles deb        # .deb (FFmpeg из зависимостей)
 ```
-Flatpak собирается из манифеста `packaging/flatpak/ru.kollagen.app.yml` (см. `packaging/flatpak/README.md`).
+Flatpak собирается из манифеста `packaging/flatpak/io.github.ManHuman504.Collagen.yml` (см. `packaging/flatpak/README.md`).
 
 ### Переменные сборки (см. `.env.example`)
 | Переменная | Назначение |
@@ -195,8 +204,8 @@ docs/            UX.md, PRIVACY.md, RELEASE_NOTES.md, RELEASE_CHECKLIST.md
 - **Импорт видео и Live-видео** зависит от кодеков WebKitGTK/GStreamer в системе; HEVC транскодируется через FFmpeg.
 - **Видео- и Live-экспорт** доступны только в настольной сборке с `ffmpeg`; в браузере — только WebM.
 - **Один текущий проект:** домашнего экрана с несколькими проектами пока нет; автосохраняется последний.
-- **Превью на Wayland:** `scripts/run.sh` по умолчанию использует нативный Wayland; при проблемах с драйвером можно включить X11/XWayland через `KOLLAGEN_FORCE_X11=1`.
-- **AppImage** содержит статический FFmpeg 7.0.2 (GPLv3, сборка johnvansickle.com) рядом с бинарником; в `.deb` FFmpeg указан в зависимостях, во Flatpak используется FFmpeg из runtime. Переменная `KOLLAGEN_FFMPEG` по-прежнему позволяет указать свой бинарник.
-- **Flathub:** идентификатор `ru.kollagen.app` требует подтверждения владения доменом `kollagen.ru`; если домен недоступен, для публикации в Flathub потребуется сменить app id на `io.github.ManHuman504.Collagen` (с миграцией профиля).
+- **Превью на Wayland:** `scripts/run.sh` по умолчанию использует нативный Wayland; при проблемах с драйвером можно включить X11/XWayland через `COLLAGEN_FORCE_X11=1`.
+- **AppImage** содержит статический FFmpeg 7.0.2 (GPLv3, сборка johnvansickle.com) рядом с бинарником; в `.deb` FFmpeg указан в зависимостях, во Flatpak используется FFmpeg из runtime. Переменная `COLLAGEN_FFMPEG` по-прежнему позволяет указать свой бинарник.
+- **Flathub:** идентификатор `io.github.ManHuman504.Collagen` привязан к GitHub-аккаунту `ManHuman504` и не требует домена. Для отправки в Flathub опубликуйте исходный репозиторий на GitHub и замените в Flatpak-манифесте `type: dir` на git-источник с тегом и commit SHA.
 
 Подробнее о продукте и UX — в [`docs/UX.md`](docs/UX.md).

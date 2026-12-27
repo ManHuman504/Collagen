@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>ru.kollagen.app</id>
+  <id>io.github.ManHuman504.Collagen</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
 
@@ -36,7 +36,7 @@
     <p xml:lang="ru">Приложение работает локально: проекты и медиафайлы хранятся на устройстве. Необязательная анонимная аналитика включается только с согласия пользователя.</p>
   </description>
 
-  <launchable type="desktop-id">ru.kollagen.app.desktop</launchable>
+  <launchable type="desktop-id">io.github.ManHuman504.Collagen.desktop</launchable>
   <provides>
     <binary>collagen</binary>
   </provides>

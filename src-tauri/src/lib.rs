@@ -147,7 +147,7 @@ async fn run_ffmpeg(
     .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))?
 }
 
-/// Корень временных папок экспорта: `$XDG_RUNTIME_DIR/kollagen-export-<user>/<job_id>`
+/// Корень временных папок экспорта: `$XDG_RUNTIME_DIR/collagen-export-<user>/<job_id>`
 /// (или `/tmp/...` с правами 0700, если XDG_RUNTIME_DIR не задан).
 fn export_root() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -159,7 +159,7 @@ fn export_root() -> PathBuf {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
-    let root = base.join(format!("kollagen-export-{user}"));
+    let root = base.join(format!("collagen-export-{user}"));
     let _ = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -169,7 +169,7 @@ fn export_root() -> PathBuf {
 }
 
 fn ffmpeg_program() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("KOLLAGEN_FFMPEG") {
+    if let Some(explicit) = std::env::var_os("COLLAGEN_FFMPEG") {
         return PathBuf::from(explicit);
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -403,7 +403,7 @@ fn video_push_frame(
 
 /// Собирает аргументы `ffmpeg` для выбранного формата.
 ///
-/// `input_pattern` — путь с `%06d` (например `/tmp/kollagen-export/job/frame_%06d.jpg`).
+/// `input_pattern` — путь с `%06d` (например `/tmp/collagen-export/job/frame_%06d.jpg`).
 fn ffmpeg_args_ex(
     format: &str,
     fps: u32,
@@ -1147,8 +1147,8 @@ pub fn run() {
         // GTK3 на Wayland берёт app_id окна из имени программы (g_get_prgname), а не из
         // GtkApplication ID. Без этого KDE искал .desktop «collagen» и показывал вместо
         // иконки приложения стандартную заглушку «W». Имя должно совпадать с
-        // идентификатором приложения и файлом ru.kollagen.app.desktop.
-        webkit2gtk::glib::set_prgname(Some("ru.kollagen.app"));
+        // идентификатором приложения и файлом io.github.ManHuman504.Collagen.desktop.
+        webkit2gtk::glib::set_prgname(Some("io.github.ManHuman504.Collagen"));
     }
 
     tauri::Builder::default()
@@ -1188,7 +1188,7 @@ pub fn run() {
             };
             let use_transparent = wayland_backend
                 && std::env::var_os("WAYLAND_DISPLAY").is_some()
-                && std::env::var_os("KOLLAGEN_OPAQUE_WINDOW").is_none();
+                && std::env::var_os("COLLAGEN_OPAQUE_WINDOW").is_none();
             config.transparent = use_transparent;
 
             let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?

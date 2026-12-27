@@ -15,7 +15,8 @@ export interface PrivacyPolicy {
 }
 
 const endpointLabel = ANALYTICS_ENDPOINT || 'сервер аналитики (указывается при сборке)';
-const contactLabel = PRIVACY_EMAIL || 'контакты, опубликованные на странице проекта';
+const contactRu = PRIVACY_EMAIL || 'GitHub-профиль разработчика: https://github.com/ManHuman504';
+const contactEn = PRIVACY_EMAIL || 'developer GitHub profile: https://github.com/ManHuman504';
 const donateParagraphRu = DONATE_URL
   ? `Кнопка «Поддержать проект» открывает внешний сайт (${DONATE_URL}) в системном браузере. Переход и любая оплата происходят на стороне этого сервиса по его собственным правилам и политике конфиденциальности; «Коллаген» не получает платёжные данные.`
   : 'Кнопка «Поддержать проект» появится в приложении после публикации ссылки; до этого она не отображается. Когда ссылка появится, переход и любая оплата будут происходить на стороне сервиса по его собственным правилам; «Коллаген» не получает платёжные данные.';
@@ -39,8 +40,8 @@ export const PRIVACY_POLICY: PrivacyPolicy = {
       title: { ru: '1. Кто обрабатывает данные', en: '1. Who processes the data' },
       paragraphs: [
         {
-          ru: `Приложение «Коллаген» развивает независимый автор проекта. По вопросам конфиденциальности и удаления данных: ${contactLabel}.`,
-          en: `Collagen is developed by an independent author. Privacy and data-deletion requests: ${contactLabel}.`,
+          ru: `Приложение «Коллаген» развивает независимый автор проекта. По вопросам конфиденциальности и удаления данных: ${contactRu}.`,
+          en: `Collagen is developed by an independent author. Privacy and data-deletion requests: ${contactEn}.`,
         },
         {
           ru: 'Политика применяется к приложению «Коллаген» версии ' + APP_VERSION + '. Дата вступления в силу: ' + PRIVACY_DATE_ISO + '.',
@@ -115,10 +116,10 @@ export const PRIVACY_POLICY: PrivacyPolicy = {
         {
           ru: PRIVACY_EMAIL
             ? `Ты можешь в любой момент отключить аналитику в «Настройках → Аналитика» — сбор и отправка прекратятся сразу. Там же можно сбросить идентификатор установки. Чтобы запросить удаление уже отправленных данных, напиши на ${PRIVACY_EMAIL}; поскольку данные обезличены, для удаления может потребоваться указать идентификатор установки из настроек.`
-            : 'Ты можешь в любой момент отключить аналитику в «Настройках → Аналитика» — сбор и отправка прекратятся сразу. Там же можно сбросить идентификатор установки. Чтобы запросить удаление уже отправленных данных, воспользуйся контактами, опубликованными на странице проекта; поскольку данные обезличены, для удаления может потребоваться указать идентификатор установки из настроек.',
+            : 'Ты можешь в любой момент отключить аналитику в «Настройках → Аналитика» — сбор и отправка прекратятся сразу. Там же можно сбросить идентификатор установки. Чтобы запросить удаление уже отправленных данных, воспользуйся GitHub-профилем разработчика (https://github.com/ManHuman504); поскольку данные обезличены, для удаления может потребоваться указать идентификатор установки из настроек.',
           en: PRIVACY_EMAIL
             ? `You can turn analytics off anytime in Preferences → Analytics — collection and transmission stop immediately. You can also reset the installation identifier there. To request deletion of data already sent, email ${PRIVACY_EMAIL}; since the data is anonymised, you may need to provide the installation ID shown in Preferences.`
-            : 'You can turn analytics off anytime in Preferences → Analytics — collection and transmission stop immediately. You can also reset the installation identifier there. To request deletion of data already sent, use the contacts published on the project page; since the data is anonymised, you may need to provide the installation ID shown in Preferences.',
+            : 'You can turn analytics off anytime in Preferences → Analytics — collection and transmission stop immediately. You can also reset the installation identifier there. To request deletion of data already sent, use the developer’s GitHub profile (https://github.com/ManHuman504); since the data is anonymised, you may need to provide the installation ID shown in Preferences.',
         },
       ],
     },
