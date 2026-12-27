@@ -199,6 +199,18 @@ function makeProject(overrides: Partial<Project> = {}): Project {
   };
 }
 
+function makeDynamicProject(overrides: Partial<Project> = {}): Project {
+  const p = makeProject(overrides);
+  // Два ключа макета => коллаж считается анимированным (полный покадровый путь).
+  return {
+    ...p,
+    layoutKeys: [
+      { id: 'k0', time: 0, canvasAspect: p.frameAspect, background: '#f2efe8', cells: [] },
+      { id: 'k1', time: Math.max(0.1, p.duration), canvasAspect: p.frameAspect, background: '#f2efe8', cells: [] },
+    ] as unknown as Project['layoutKeys'],
+  };
+}
+
 function setTauri(enable: boolean): void {
   const w = g.window as Record<string, unknown>;
   if (enable) w.__TAURI_INTERNALS__ = {};
@@ -231,6 +243,7 @@ function installVideoInvoke(opts: {
         opts.onPush?.(args, count);
         return count;
       case 'video_finish':
+      case 'video_finish_still':
         if (opts.finishError) throw new Error(opts.finishError);
         return null;
       default:
@@ -476,7 +489,7 @@ describe('exportVideo: Tauri-путь', () => {
     const progress: ExportProgress[] = [];
 
     const result = await exportVideo(
-      makeProject({ duration: 1, frameAspect: 16 / 9 }),
+      makeDynamicProject({ duration: 1, frameAspect: 16 / 9 }),
       { format: 'mp4', width: 800, fps: 30, fileName: 'ролик', quality: 0.8 },
       (p) => progress.push(p),
     );
@@ -536,12 +549,39 @@ describe('exportVideo: Tauri-путь', () => {
     }
   });
 
+  it('статичный коллаж: рендерит один кадр и вызывает video_finish_still с длительностью', async () => {
+    const calls = installVideoInvoke();
+    mockState.save.mockResolvedValue('/tmp/статик.mp4');
+    const progress: ExportProgress[] = [];
+    const result = await exportVideo(
+      makeProject({ duration: 6, frameAspect: 1 }),
+      { format: 'mp4', width: 800, fps: 24, fileName: 'статик', quality: 0.8 },
+      (p) => progress.push(p),
+    );
+    expect(result).toEqual({ fileName: 'статик.mp4', path: '/tmp/статик.mp4' });
+    // Макет без анимации, медиа и ключей => один рендер вместо 144 кадров.
+    expect(mockState.evaluateTimes).toEqual([0]);
+    expect(toBlobCalls).toHaveLength(1);
+    expect(calls.filter((c) => c.cmd === 'video_push_frame')).toHaveLength(1);
+    expect(calls.some((c) => c.cmd === 'video_finish')).toBe(false);
+    const finish = calls.find((c) => c.cmd === 'video_finish_still')!;
+    expect(finish.args).toMatchObject({
+      outputPath: '/tmp/статик.mp4',
+      format: 'mp4',
+      fps: 24,
+      quality: 0.8,
+      duration: 6,
+    });
+    expect(progress.some((p) => p.phase === 'rendering' && p.frame === 1 && p.totalFrames === 1)).toBe(true);
+    expect(progress[progress.length - 1]).toMatchObject({ phase: 'done', ratio: 1 });
+  });
+
   it('округляет ширину и высоту до чётных и считает totalFrames = round(duration*fps)', async () => {
     const calls = installVideoInvoke();
     mockState.save.mockResolvedValue('/tmp/out.webm');
 
     const result = await exportVideo(
-      makeProject({ duration: 1.25, frameAspect: 1 }),
+      makeDynamicProject({ duration: 1.25, frameAspect: 1 }),
       { format: 'webm', width: 1281, fps: 24, fileName: 'out' },
     );
     expect(result.fileName).toBe('out.webm');
@@ -563,7 +603,7 @@ describe('exportVideo: Tauri-путь', () => {
     const calls = installVideoInvoke();
     mockState.save.mockResolvedValue('/tmp/гифка');
     const result = await exportVideo(
-      makeProject({ duration: 0.5, frameAspect: 1 }),
+      makeDynamicProject({ duration: 0.5, frameAspect: 1 }),
       { format: 'gif', width: 320, fps: 24, fileName: 'гифка' },
     );
     expect(result).toEqual({ fileName: 'гифка.gif', path: '/tmp/гифка.gif' });
@@ -619,7 +659,7 @@ describe('exportVideo: Tauri-путь', () => {
 
     await expect(
       exportVideo(
-        makeProject({ duration: 0.5, frameAspect: 16 / 9 }),
+        makeDynamicProject({ duration: 0.5, frameAspect: 16 / 9 }),
         { format: 'mp4', width: 640, fps: 30, fileName: 'ролик' },
         (p) => progress.push(p),
         controller.signal,
@@ -642,7 +682,7 @@ describe('exportVideo: Tauri-путь', () => {
     mockState.save.mockResolvedValue('/tmp/ролик.webm');
     await expect(
       exportVideo(
-        makeProject({ duration: 0.1, frameAspect: 1 }),
+        makeDynamicProject({ duration: 0.1, frameAspect: 1 }),
         { format: 'webm', width: 320, fps: 24, fileName: 'ролик' },
       ),
     ).rejects.toThrow('Ошибка кодирования видео (ffmpeg): boom');

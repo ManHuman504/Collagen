@@ -3,7 +3,9 @@
  * (через нативный бэкенд Tauri + ffmpeg; в обычном браузере — только WebM через MediaRecorder).
  */
 import { evaluateScene } from '../domain';
+import { DEFAULT_CROP } from '../domain/defaults';
 import type {
+  CropState,
   ExportProgress,
   ExportResult,
   ExportStillOptions,
@@ -12,6 +14,7 @@ import type {
 } from '../domain/types';
 import { renderScene } from '../render/renderScene';
 import { buildPdfFromJpeg } from './pdf';
+import { isGifAsset } from '../lib/gif';
 
 export { renderScene, clearMediaCache } from '../render/renderScene';
 export { buildPdfFromJpeg } from './pdf';
@@ -382,6 +385,48 @@ interface VideoPlan {
   totalFrames: number;
   base: string;
   savePath?: string;
+  /** В ролике нет анимации (один макет, нет видео/Live/GIF и меняющихся ключей). */
+  staticStill: boolean;
+}
+
+function sameCrop(a: CropState | undefined, b: CropState | undefined): boolean {
+  const x = a ?? DEFAULT_CROP;
+  const y = b ?? DEFAULT_CROP;
+  return (
+    Math.abs(x.zoom - y.zoom) < 1e-6 &&
+    Math.abs(x.offsetX - y.offsetX) < 1e-6 &&
+    Math.abs(x.offsetY - y.offsetY) < 1e-6 &&
+    (x.mode ?? 'cover') === (y.mode ?? 'cover')
+  );
+}
+
+/**
+ * Проверяет, что кадр коллажа не меняется со временем. Тогда для видео достаточно
+ * отрендерить один кадр и зациклить его в ffmpeg — это в десятки раз быстрее.
+ */
+function isStaticCollage(project: Project): boolean {
+  if ((project.layoutKeys?.length ?? 0) > 1) return false;
+  const mediaById = new Map(project.media.map((m) => [m.id, m]));
+  const usedMediaIds = new Set<string>();
+  for (const key of project.layoutKeys ?? []) {
+    for (const c of key.cells) {
+      const mid = project.cells[c.cellId]?.mediaId;
+      if (mid) usedMediaIds.add(mid);
+    }
+  }
+  for (const id of usedMediaIds) {
+    const m = mediaById.get(id);
+    if (!m) continue;
+    if (m.kind === 'video' || m.live || isGifAsset(m)) return false;
+  }
+  for (const [cellId, keys] of Object.entries(project.mediaKeys ?? {})) {
+    if (!keys || keys.length === 0) continue;
+    const base = project.cells[cellId]?.crop ?? DEFAULT_CROP;
+    for (const k of keys) {
+      if (!sameCrop(k.crop, base)) return false;
+    }
+  }
+  return true;
 }
 
 function planVideo(project: Project, options: ExportVideoOptions): VideoPlan {
@@ -408,6 +453,7 @@ function planVideo(project: Project, options: ExportVideoOptions): VideoPlan {
     totalFrames,
     base,
     savePath: options.savePath,
+    staticStill: isStaticCollage(project),
   };
 }
 
@@ -464,23 +510,33 @@ async function exportVideoInTauri(
   try {
     report({ phase: 'preparing', ratio: 0.02, frame: 0, totalFrames });
 
-    for (let i = 0; i < totalFrames; i += 1) {
-      if (signal?.aborted) throw new ExportCancelledError();
-
-      const t = i / fps;
-      const scene = evaluateScene(project, t);
+    if (plan.staticStill) {
+      // Статичный коллаж: рендерим ОДИН кадр, ffmpeg сам зациклит его на длительность.
+      const scene = evaluateScene(project, 0);
       await renderScene(ctx, project, scene, width, height);
-
       const blob = await canvasToBlob(canvas, 'image/jpeg', frameQuality);
       const jpegBase64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
       await invoke('video_push_frame', { jobId, jpegBase64 });
+      report({ phase: 'rendering', ratio: 0.88, frame: 1, totalFrames: 1 });
+    } else {
+      for (let i = 0; i < totalFrames; i += 1) {
+        if (signal?.aborted) throw new ExportCancelledError();
 
-      report({
-        phase: 'rendering',
-        ratio: 0.02 + 0.86 * ((i + 1) / totalFrames),
-        frame: i + 1,
-        totalFrames,
-      });
+        const t = i / fps;
+        const scene = evaluateScene(project, t);
+        await renderScene(ctx, project, scene, width, height);
+
+        const blob = await canvasToBlob(canvas, 'image/jpeg', frameQuality);
+        const jpegBase64 = bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+        await invoke('video_push_frame', { jobId, jpegBase64 });
+
+        report({
+          phase: 'rendering',
+          ratio: 0.02 + 0.86 * ((i + 1) / totalFrames),
+          frame: i + 1,
+          totalFrames,
+        });
+      }
     }
 
     if (signal?.aborted) throw new ExportCancelledError();
@@ -494,13 +550,24 @@ async function exportVideoInTauri(
     }, 250);
 
     try {
-      await invoke('video_finish', {
-        jobId,
-        outputPath: path,
-        format,
-        fps,
-        quality,
-      });
+      if (plan.staticStill) {
+        await invoke('video_finish_still', {
+          jobId,
+          outputPath: path,
+          format,
+          fps,
+          quality,
+          duration: Math.max(0.1, plan.duration),
+        });
+      } else {
+        await invoke('video_finish', {
+          jobId,
+          outputPath: path,
+          format,
+          fps,
+          quality,
+        });
+      }
       finished = true;
     } finally {
       clearInterval(ticker);

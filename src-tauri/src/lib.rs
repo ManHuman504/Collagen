@@ -189,12 +189,13 @@ fn video_push_frame(
 /// Собирает аргументы `ffmpeg` для выбранного формата.
 ///
 /// `input_pattern` — путь с `%06d` (например `/tmp/kollagen-export/job/frame_%06d.jpg`).
-fn ffmpeg_args(
+fn ffmpeg_args_ex(
     format: &str,
     fps: u32,
     quality: f64,
     input_pattern: &str,
     output_path: &str,
+    still_duration: Option<f64>,
 ) -> Result<Vec<String>, String> {
     if fps == 0 {
         return Err("Некорректная частота кадров".to_string());
@@ -211,13 +212,34 @@ fn ffmpeg_args(
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
-        "-framerate".into(),
-        fps.to_string(),
-        "-start_number".into(),
-        "0".into(),
-        "-i".into(),
-        input_pattern.to_string(),
     ];
+    if let Some(dur) = still_duration {
+        // Статичный коллаж: одно JPEG-изображение зацикливается на всю длительность.
+        let d = if dur.is_finite() && dur > 0.0 {
+            dur.min(600.0)
+        } else {
+            1.0
+        };
+        args.extend([
+            "-loop".into(),
+            "1".into(),
+            "-framerate".into(),
+            fps.to_string(),
+            "-t".into(),
+            format!("{d:.3}"),
+            "-i".into(),
+            input_pattern.to_string(),
+        ]);
+    } else {
+        args.extend([
+            "-framerate".into(),
+            fps.to_string(),
+            "-start_number".into(),
+            "0".into(),
+            "-i".into(),
+            input_pattern.to_string(),
+        ]);
+    }
 
     match fmt.as_str() {
         "mp4" => {
@@ -228,7 +250,7 @@ fn ffmpeg_args(
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "medium",
+                    "veryfast",
                     "-crf",
                     &crf.to_string(),
                     "-pix_fmt",
@@ -255,7 +277,7 @@ fn ffmpeg_args(
                     "-row-mt",
                     "1",
                     "-cpu-used",
-                    "2",
+                    "4",
                     "-pix_fmt",
                     "yuv420p",
                     "-an",
@@ -292,13 +314,25 @@ fn ffmpeg_args(
     Ok(args)
 }
 
+/// Аргументы ffmpeg для последовательности кадров `frame_%06d.jpg`.
+fn ffmpeg_args(
+    format: &str,
+    fps: u32,
+    quality: f64,
+    input_pattern: &str,
+    output_path: &str,
+) -> Result<Vec<String>, String> {
+    ffmpeg_args_ex(format, fps, quality, input_pattern, output_path, None)
+}
+
 /// Собственно кодирование: запускает ffmpeg в блокирующем пуле и проверяет результат.
-async fn encode_video(
+async fn encode_video_ex(
     job: &VideoJob,
     output_path: &str,
     format: &str,
     fps: u32,
     quality: f64,
+    still_duration: Option<f64>,
 ) -> Result<(), String> {
     if job.count == 0 {
         return Err("Не отрисовано ни одного кадра видео".to_string());
@@ -323,9 +357,18 @@ async fn encode_video(
         let _ = fs::remove_file(&out);
     }
 
-    let pattern = job.dir.join("frame_%06d.jpg");
-    let pattern_str = pattern.to_string_lossy().to_string();
-    let args = ffmpeg_args(format, fps, quality, &pattern_str, output_path)?;
+    let (pattern, args) = if still_duration.is_some() {
+        let still = job.dir.join("frame_000000.jpg");
+        let still_str = still.to_string_lossy().to_string();
+        let args = ffmpeg_args_ex(format, fps, quality, &still_str, output_path, still_duration)?;
+        (still, args)
+    } else {
+        let pattern = job.dir.join("frame_%06d.jpg");
+        let pattern_str = pattern.to_string_lossy().to_string();
+        let args = ffmpeg_args_ex(format, fps, quality, &pattern_str, output_path, None)?;
+        (pattern, args)
+    };
+    let _ = pattern;
 
     let output = tauri::async_runtime::spawn_blocking(move || {
         Command::new("ffmpeg")
@@ -367,6 +410,16 @@ async fn encode_video(
     }
 }
 
+async fn encode_video(
+    job: &VideoJob,
+    output_path: &str,
+    format: &str,
+    fps: u32,
+    quality: f64,
+) -> Result<(), String> {
+    encode_video_ex(job, output_path, format, fps, quality, None).await
+}
+
 /// Завершает задание: кодирует накопленные кадры в итоговый файл и убирает временную папку.
 #[tauri::command]
 async fn video_finish(
@@ -390,6 +443,48 @@ async fn video_finish(
     let result = encode_video(&job, &output_path, &format, fps, quality).await;
 
     // Временные кадры и запись о задании удаляем в любом случае.
+    remove_dir_if_exists(&job.dir);
+    if let Ok(mut jobs) = state.jobs.lock() {
+        jobs.remove(&job_id);
+    }
+    result
+}
+
+/// Быстрый экспорт статичного коллажа: один кадр `frame_000000.jpg` зацикливается
+/// ffmpeg на всю длительность ролика (без рендера и передачи сотен одинаковых кадров).
+#[tauri::command]
+async fn video_finish_still(
+    job_id: String,
+    output_path: String,
+    format: String,
+    fps: u32,
+    quality: f64,
+    duration: f64,
+    state: State<'_, ExportState>,
+) -> Result<(), String> {
+    let job = {
+        let jobs = state
+            .jobs
+            .lock()
+            .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+        jobs.get(&job_id)
+            .cloned()
+            .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
+    };
+    if duration <= 0.0 || !duration.is_finite() {
+        return Err("Некорректная длительность видео".to_string());
+    }
+
+    let result = encode_video_ex(
+        &job,
+        &output_path,
+        &format,
+        fps,
+        quality,
+        Some(duration),
+    )
+    .await;
+
     remove_dir_if_exists(&job.dir);
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.remove(&job_id);
@@ -788,7 +883,8 @@ pub fn run() {
             video_cancel,
             get_system_info,
             read_dropped_files,
-            transcode_video_base64
+            transcode_video_base64,
+            video_finish_still
         ])
         .setup(|app| {
             let mut config = app
@@ -899,6 +995,22 @@ mod tests {
             .join(" ");
         assert!(gifHigh.contains("palettegen=max_colors=235"));
         assert!(gifHigh.contains("paletteuse=dither=sierra2_4a"));
+
+        // Статичный коллаж: один файл зацикливается на длительность ролика.
+        let still = ffmpeg_args_ex(
+            "mp4",
+            30,
+            0.85,
+            "/tmp/frame_000000.jpg",
+            "/tmp/out.mp4",
+            Some(6.0),
+        )
+        .unwrap()
+        .join(" ");
+        assert!(still.contains("-loop 1"));
+        assert!(still.contains("-framerate 30 -t 6.000 -i /tmp/frame_000000.jpg"));
+        assert!(still.contains("-preset veryfast"));
+        assert!(!still.contains("frame_%06d"));
 
         assert!(ffmpeg_args("avi", 30, 0.5, "a", "b").is_err());
     }
