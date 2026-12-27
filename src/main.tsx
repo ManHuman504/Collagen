@@ -4,7 +4,8 @@ import '@fontsource-variable/unbounded';
 import './styles.css';
 import App from './App';
 import { resolveTheme, usePreferencesStore } from './state/preferencesStore';
-import { loadProject } from './state/persistence';
+import { loadProject, markLoadFailed } from './state/persistence';
+import { translateNow } from './i18n';
 import { useEditorStore } from './state/editorStore';
 
 // Needed before React mounts: without this WebKit may navigate to a dropped file and show it full-screen.
@@ -50,7 +51,10 @@ async function boot() {
     const saved = await loadProject();
     if (saved) useEditorStore.getState().hydrateProject(saved);
   } catch {
-    /* corrupted state or disabled storage: start with a clean project */
+    // Не начинаем молча с чистого листа: предупреждаем и не даём autosave
+    // перезаписать прежний проект без резервной копии.
+    markLoadFailed();
+    useEditorStore.getState().showToast(translateNow('status.loadError'), 'error');
   }
 
   createRoot(document.getElementById('root')!).render(<App />);

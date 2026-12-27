@@ -4,3 +4,22 @@ src-tauri/target/
 src-tauri/gen/
 *.log
 .DS_Store
+
+# local secrets and env overrides
+.env
+.env.local
+.env.*.local
+
+# package artifacts
+*.AppImage
+*.deb
+*.rpm
+*.flatpak
+packaging/screenshots/*.tmp
+_build/
+.flatpak-builder/
+build-dir/
+repo/
+
+# bundled static FFmpeg for AppImage builds (downloaded locally)
+src-tauri/binaries/

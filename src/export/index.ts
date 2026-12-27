@@ -15,6 +15,7 @@ import type {
 import { renderScene } from '../render/renderScene';
 import { buildPdfFromJpeg } from './pdf';
 import { isGifAsset } from '../lib/gif';
+import { translateNow } from '../i18n';
 
 export { renderScene, clearMediaCache } from '../render/renderScene';
 export { buildPdfFromJpeg } from './pdf';
@@ -299,7 +300,7 @@ export async function exportStill(
         mime: 'image/png',
         filterName: 'PNG',
         filterExts: ['png'],
-        title: 'Сохранить изображение PNG',
+        title: translateNow('dialog.saveImage', { format: 'PNG' }),
       };
     } else if (format === 'jpeg') {
       const blob = await canvasToBlob(canvas, 'image/jpeg', quality);
@@ -310,7 +311,7 @@ export async function exportStill(
         mime: 'image/jpeg',
         filterName: 'JPEG',
         filterExts: ['jpg', 'jpeg'],
-        title: 'Сохранить изображение JPEG',
+        title: translateNow('dialog.saveImage', { format: 'JPEG' }),
       };
     } else {
       // PDF: одна страница с встроенным JPEG; DPI задаёт физический размер страницы.
@@ -324,7 +325,7 @@ export async function exportStill(
         mime: 'application/pdf',
         filterName: 'PDF',
         filterExts: ['pdf'],
-        title: 'Сохранить документ PDF',
+        title: translateNow('dialog.savePdf'),
       };
     }
 
@@ -366,9 +367,16 @@ function normalizeFps(fps: number): number {
 }
 
 function makeJobId(): string {
-  const stamp = Date.now().toString(36);
-  const rand = Math.random().toString(36).slice(2, 10);
-  return `job_${stamp}_${rand}`;
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `exp_${crypto.randomUUID()}`;
+    }
+  } catch {
+    /* fallback below */
+  }
+  return `exp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}_${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
 }
 
 interface VideoPlan {
@@ -471,11 +479,12 @@ async function exportVideoInTauri(
   } else {
     const { save } = await import('@tauri-apps/plugin-dialog');
     const dialogInfo =
-      format === 'mp4'
-        ? { title: 'Экспорт видео MP4', name: 'Видео MP4' }
-        : format === 'webm'
-          ? { title: 'Экспорт видео WebM', name: 'Видео WebM' }
-          : { title: 'Экспорт анимации GIF', name: 'Анимация GIF' };
+      format === 'gif'
+        ? { title: translateNow('dialog.exportGif'), name: 'GIF' }
+        : {
+            title: translateNow('dialog.exportVideo', { format: format.toUpperCase() }),
+            name: format.toUpperCase(),
+          };
 
     const chosen = await save({
       title: dialogInfo.title,
@@ -492,6 +501,18 @@ async function exportVideoInTauri(
 
   const jobId = makeJobId();
   await invoke('video_begin', { jobId, width, height });
+
+  // Отмена во время кодирования ffmpeg: просим Rust завершить процесс.
+  const cancelBackend = () => {
+    void invoke('video_cancel', { jobId }).catch(() => {
+      /* noop */
+    });
+  };
+  if (signal?.aborted) {
+    cancelBackend();
+    throw new ExportCancelledError();
+  }
+  signal?.addEventListener('abort', cancelBackend, { once: true });
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -568,24 +589,30 @@ async function exportVideoInTauri(
           quality,
         });
       }
+      if (signal?.aborted) throw new ExportCancelledError();
       finished = true;
     } finally {
       clearInterval(ticker);
     }
 
+    if (signal?.aborted) throw new ExportCancelledError();
     report({ phase: 'saving', ratio: 0.98, frame: totalFrames, totalFrames });
     report({ phase: 'done', ratio: 1, frame: totalFrames, totalFrames });
     return { fileName: pathBaseName(path), path };
   } catch (err) {
     if (!finished) {
       try {
+        if (signal?.aborted) cancelBackend();
         await invoke('video_cancel', { jobId });
       } catch {
         /* noop */
       }
     }
+    if (signal?.aborted) throw new ExportCancelledError();
     if (err instanceof ExportCancelledError) throw err;
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', cancelBackend);
   }
 }
 

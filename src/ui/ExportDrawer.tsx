@@ -110,10 +110,6 @@ function ExportDrawerInner() {
     };
   }, [setExportOpen]);
 
-  const resetResult = () => {
-    /* настройки можно менять, пока очередь рендерит предыдущие задания */
-  };
-
   const aspect = project.frameAspect > 0 ? project.frameAspect : 1;
   const sDims = stillDims(stillWidth, aspect);
   const vDims = evenVideoDims(videoWidth, aspect);
@@ -185,12 +181,10 @@ function ExportDrawerInner() {
       if (tauri) {
         const chosen = await pickSavePath({
           title:
-            videoFormat === 'mp4'
-              ? 'Экспорт видео MP4'
-              : videoFormat === 'webm'
-                ? 'Экспорт видео WebM'
-                : 'Экспорт анимации GIF',
-          name: videoFormat === 'mp4' ? 'Видео MP4' : videoFormat === 'webm' ? 'Видео WebM' : 'Анимация GIF',
+            videoFormat === 'gif'
+              ? t('dialog.exportGif')
+              : t('dialog.exportVideo', { format: videoFormat.toUpperCase() }),
+          name: videoFormat.toUpperCase(),
           exts: [ext],
           defaultPath: `${base}.${ext}`,
         });
@@ -219,7 +213,7 @@ function ExportDrawerInner() {
       let savePath: string | undefined;
       if (tauri) {
         const chosen = await pickSavePath({
-          title: 'Экспорт Live Photo',
+          title: t('dialog.exportLivePhoto'),
           name: 'JPEG',
           exts: ['jpg', 'jpeg'],
           defaultPath: `${base}.jpg`,
@@ -253,7 +247,10 @@ function ExportDrawerInner() {
     let savePath: string | undefined;
     if (tauri) {
       const chosen = await pickSavePath({
-        title: 'Сохранить изображение',
+        title:
+          stillFormat === 'pdf'
+            ? t('dialog.savePdf')
+            : t('dialog.saveImage', { format: stillFormat.toUpperCase() }),
         name: stillFormat === 'png' ? 'PNG' : stillFormat === 'jpeg' ? 'JPEG' : 'PDF',
         exts: stillFormat === 'jpeg' ? ['jpg', 'jpeg'] : [ext],
         defaultPath: `${base}.${ext}`,
@@ -291,7 +288,6 @@ function ExportDrawerInner() {
   const switchTab = (next: ExportTab) => {
     if (next === tab) return;
     setTab(next);
-    resetResult();
   };
 
   const jobStatusText = (job: ExportJob): string => {
@@ -299,7 +295,7 @@ function ExportDrawerInner() {
     if (job.status === 'running') return phaseText(job.progress);
     if (job.status === 'done') return t('export.done');
     if (job.status === 'cancelled') return t('export.cancelled');
-    return errorMessage(job.error ?? t('export.error'));
+    return t('export.error');
   };
   const finishedCount = jobs.filter(
     (j) => j.status === 'done' || j.status === 'error' || j.status === 'cancelled',
@@ -384,8 +380,7 @@ function ExportDrawerInner() {
                       className={`format-card${videoFormat === f ? ' is-active' : ''}`}
                       onClick={() => {
                         setVideoFormat(f);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       <strong>{f.toUpperCase()}</strong>
                       <small>
@@ -421,8 +416,7 @@ function ExportDrawerInner() {
                       className={videoWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setVideoWidth(r.value);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       {r.label}
                     </button>
@@ -441,8 +435,7 @@ function ExportDrawerInner() {
                         className={fps === v ? 'is-active' : ''}
                         onClick={() => {
                           setFps(v);
-                          resetResult();
-                        }}
+                                              }}
                       >
                         {v}
                       </button>
@@ -462,8 +455,7 @@ function ExportDrawerInner() {
                     value={videoQuality}
                     onChange={(e) => {
                       setVideoQuality(Number(e.target.value));
-                      resetResult();
-                    }}
+                                      }}
                   />
                 </div>
               </div>
@@ -494,8 +486,7 @@ function ExportDrawerInner() {
                       className={`format-card${liveVariant === v ? ' is-active' : ''}`}
                       onClick={() => {
                         setLiveVariant(v);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       <strong>{t(v === 'android' ? 'export.liveAndroidTitle' : 'export.liveAppleTitle')}</strong>
                       <small>{t(v === 'android' ? 'export.liveAndroidNote' : 'export.liveAppleNote')}</small>
@@ -522,8 +513,7 @@ function ExportDrawerInner() {
                       className={liveWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setLiveWidth(r.value);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       {r.label}
                     </button>
@@ -542,8 +532,7 @@ function ExportDrawerInner() {
                         className={liveFps === v ? 'is-active' : ''}
                         onClick={() => {
                           setLiveFps(v);
-                          resetResult();
-                        }}
+                                              }}
                       >
                         {v}
                       </button>
@@ -563,8 +552,7 @@ function ExportDrawerInner() {
                     value={liveQuality}
                     onChange={(e) => {
                       setLiveQuality(Number(e.target.value));
-                      resetResult();
-                    }}
+                                      }}
                   />
                 </div>
               </div>
@@ -589,8 +577,7 @@ function ExportDrawerInner() {
                       className={`format-card${stillFormat === f ? ' is-active' : ''}`}
                       onClick={() => {
                         setStillFormat(f);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       <strong>{f === 'jpeg' ? 'JPG' : f.toUpperCase()}</strong>
                       <small>
@@ -620,8 +607,7 @@ function ExportDrawerInner() {
                       className={stillWidth === r.value ? 'is-active' : ''}
                       onClick={() => {
                         setStillWidth(r.value);
-                        resetResult();
-                      }}
+                                          }}
                     >
                       {r.label}
                     </button>
@@ -640,8 +626,7 @@ function ExportDrawerInner() {
                         className={dpi === v ? 'is-active' : ''}
                         onClick={() => {
                           setDpi(v);
-                          resetResult();
-                        }}
+                                              }}
                       >
                         {v} DPI
                       </button>
@@ -664,8 +649,7 @@ function ExportDrawerInner() {
                     value={stillQuality}
                     onChange={(e) => {
                       setStillQuality(Number(e.target.value));
-                      resetResult();
-                    }}
+                                      }}
                   />
                 </div>
               )}
@@ -685,8 +669,7 @@ function ExportDrawerInner() {
                 maxLength={80}
                 onChange={(e) => {
                   setFileName(e.target.value);
-                  resetResult();
-                }}
+                              }}
               />
               <span className="filename-ext">.{ext}</span>
             </div>

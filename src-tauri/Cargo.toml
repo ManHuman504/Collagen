@@ -1,8 +1,10 @@
 [package]
 name = "collagen"
-version = "0.2.0"
+version = "0.3.0"
 description = "Коллаген — студия живого коллажа"
-authors = ["Коллаген"]
+authors = ["feeloowe"]
+license = "GPL-3.0-or-later"
+homepage = "https://github.com/ManHuman504"
 edition = "2021"
 rust-version = "1.77.2"
 

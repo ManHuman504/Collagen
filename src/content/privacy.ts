@@ -18,10 +18,10 @@ const endpointLabel = ANALYTICS_ENDPOINT || 'сервер аналитики (у
 const contactLabel = PRIVACY_EMAIL || 'контакты, опубликованные на странице проекта';
 const donateParagraphRu = DONATE_URL
   ? `Кнопка «Поддержать проект» открывает внешний сайт (${DONATE_URL}) в системном браузере. Переход и любая оплата происходят на стороне этого сервиса по его собственным правилам и политике конфиденциальности; «Коллаген» не получает платёжные данные.`
-  : 'Кнопка «Поддержать проект» будет открывать внешнюю страницу поддержки после публикации ссылки. Переход и любая оплата будут происходить на стороне сервиса по его собственным правилам; «Коллаген» не получает платёжные данные.';
+  : 'Кнопка «Поддержать проект» появится в приложении после публикации ссылки; до этого она не отображается. Когда ссылка появится, переход и любая оплата будут происходить на стороне сервиса по его собственным правилам; «Коллаген» не получает платёжные данные.';
 const donateParagraphEn = DONATE_URL
   ? `The “Support the project” button opens an external site (${DONATE_URL}) in your system browser. The visit and any payment happen on that service under its own terms and privacy policy; Collagen never receives payment data.`
-  : 'The “Support the project” button will open an external support page once the link is published. Any payment will happen on that service under its own terms; Collagen never receives payment data.';
+  : 'The “Support the project” button will appear in the app once the link is published; until then it is not shown. When available, the visit and any payment will happen on that service under its own terms; Collagen never receives payment data.';
 
 export const PRIVACY_POLICY: PrivacyPolicy = {
   version: APP_VERSION,
@@ -82,8 +82,8 @@ export const PRIVACY_POLICY: PrivacyPolicy = {
       title: { ru: '4. Что не собирается', en: '4. What is never collected' },
       paragraphs: [
         {
-          ru: 'Мы не собираем и не передаём: фотографии и видео, содержимое коллажей и проектов, названия файлов и проектов, пути к файлам, личные документы, имя пользователя ОС, имя компьютера, серийные номера, точные координаты и адреса, контакты и иные персональные данные. Сервер не сохраняет IP-адрес, не использует cookies и не строит поведенческие профили.',
-          en: 'We never collect or transmit: photos or videos, collage or project contents, file or project names, file paths, personal documents, OS user name, computer name, serial numbers, precise location or addresses, contacts or other personal data. The server does not store IP addresses, uses no cookies and builds no behavioural profiles.',
+          ru: 'Мы не собираем и не передаём: фотографии и видео, содержимое коллажей и проектов, названия файлов и проектов, пути к файлам, личные документы, имя пользователя ОС, имя компьютера, серийные номера, точные координаты и адреса, контакты и иные персональные данные. Сервер аналитики не сохраняет IP-адрес в базе и журналах, не использует cookies и не строит поведенческие профили; журнал доступа веб-сервера для домена аналитики отключён.',
+          en: 'We never collect or transmit: photos or videos, collage or project contents, file or project names, file paths, personal documents, OS user name, computer name, serial numbers, precise location or addresses, contacts or other personal data. The analytics server does not store IP addresses in its database or logs, uses no cookies and builds no behavioural profiles; access logging on the analytics web server is disabled.',
         },
       ],
     },
@@ -91,8 +91,8 @@ export const PRIVACY_POLICY: PrivacyPolicy = {
       title: { ru: '5. Зачем это нужно', en: '5. Why we collect it' },
       paragraphs: [
         {
-          ru: 'Анонимная статистика нужна, чтобы понимать аудиторию приложения, востребованность функций и форматов экспорта, стабильность версий и принимать решения о развитии «Коллагена». Оценки помогают понять удовлетворённость пользователей. Данные используются только в агрегированном виде.',
-          en: 'Anonymous statistics help us understand the app audience, which features and export formats are used, version adoption, and guide Collagen’s development. Ratings help us gauge satisfaction. Data is used in aggregate form only.',
+          ru: 'Анонимная статистика нужна, чтобы понимать аудиторию приложения, востребованность функций и форматов экспорта, стабильность версий и принимать решения о развитии «Коллагена». Оценки помогают понять удовлетворённость пользователей. Сырые события, реестр установок, суточные агрегаты и оценки с отзывами используются для сводной статистики и показа отзывов в панели разработчика; сроки их хранения указаны ниже.',
+          en: 'Anonymous statistics help us understand the app audience, which features and export formats are used, version adoption, and guide Collagen’s development. Ratings help us gauge satisfaction. Raw events, the installation registry, daily aggregates and ratings with reviews are used for summary statistics and to show reviews in the developer dashboard; retention periods are listed below.',
         },
       ],
     },

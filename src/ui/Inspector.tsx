@@ -85,8 +85,12 @@ export function Inspector() {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (files.length === 0) return;
-    await importAndPlaceFiles(files, cellId, null);
-    useEditorStore.getState().selectCell(cellId);
+    try {
+      await importAndPlaceFiles(files, cellId, null);
+      useEditorStore.getState().selectCell(cellId);
+    } catch {
+      /* ошибка импорта уже обработана */
+    }
   };
 
   const onPickSvg = async (e: React.ChangeEvent<HTMLInputElement>) => {

@@ -279,7 +279,9 @@ function MediaPanel() {
 
   const onFiles = (files: File[]) => {
     if (files.length === 0) return;
-    void importAndPlaceFiles(files);
+    void importAndPlaceFiles(files).catch(() => {
+      /* ошибка импорта уже обработана */
+    });
   };
 
   const insertAsset = (assetId: string) => {
@@ -437,6 +439,18 @@ function LayoutPanel() {
   };
 
   const closeSaveDialog = () => setSaveOpen(false);
+
+  useEffect(() => {
+    if (!saveOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSaveOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saveOpen]);
 
   const commitSavePreset = () => {
     const current = evaluateScene(project, mode === 'motion' ? playhead : 0);

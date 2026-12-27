@@ -129,7 +129,7 @@ export function shouldShowRatingPrompt(
   >,
   now: number,
 ): boolean {
-  if (state.consent === 'unknown') return false;
+  if (state.consent !== 'granted') return false;
   if (state.ratedAt) return false;
   if (state.ratingSnoozedUntil && state.ratingSnoozedUntil > now) return false;
   // Don't ask more than once per 14 days even if the prompt was closed without an explicit snooze.

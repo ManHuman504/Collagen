@@ -421,6 +421,67 @@ test('store: невалидный батч отклоняется и ничег�
   assert.equal((await fs.readdir(dir)).includes('ratings.jsonl'), false);
 });
 
+test('store: зарезервированные идентификаторы отклоняются, prototype pollution невозможна', async (t) => {
+  const { store, dir } = await makeStore(t);
+  const now = store.now();
+  for (const badId of ['__proto__', 'constructor', 'prototype']) {
+    await assert.rejects(
+      () => store.ingestBatch({ installationId: badId, events: [ev('motion_enabled', now)] }, now),
+      ValidationError,
+    );
+    await assert.rejects(
+      () => store.ingestBatch({ installationId: 'inst-ok', events: [ev('motion_enabled', now, {}, badId)] }, now),
+      ValidationError,
+    );
+    await assert.rejects(() => store.ingestRating({ installationId: badId, rating: 5 }, now), ValidationError);
+  }
+  assert.equal(Object.prototype.sessions, undefined);
+  assert.equal(Object.prototype.version, undefined);
+  assert.equal(Object.prototype.activeSeconds, undefined);
+  assert.deepEqual(await store.getOverview('all', now).then((o) => o.audience.totalInstalls), 0);
+  const files = await fs.readdir(dir);
+  assert.equal(files.includes('events.jsonl'), false);
+});
+
+test('store: каталог данных 0700, файлы 0600', async (t) => {
+  const { store, dir } = await makeStore(t);
+  const now = store.now();
+  await store.ingestBatch({ installationId: 'inst-perm', events: [ev('app_open', now, linuxAppOpen('0.3.0'))] }, now);
+  await store.ingestRating({ installationId: 'inst-perm', rating: 5, review: 'ок' }, now);
+  const mode = async (p) => (await fs.stat(p)).mode & 0o777;
+  assert.equal(await mode(dir), 0o700);
+  for (const name of ['events.jsonl', 'ratings.jsonl', 'installs.json', 'aggregates.json', 'meta.json']) {
+    assert.equal(await mode(path.join(dir, name)), 0o600, name);
+  }
+});
+
+test('HTTP: встроенная Basic Auth для панели и /api при ANALYTICS_ADMIN_PASSWORD', async (t) => {
+  const { baseUrl } = await startServer(t, { adminUser: 'admin', adminPassword: 's3cret' });
+  const auth = 'Basic ' + Buffer.from('admin:s3cret').toString('base64');
+  const bad = 'Basic ' + Buffer.from('admin:wrong').toString('base64');
+  for (const route of ['/', '/api/overview', '/assets/app.js']) {
+    const anon = await fetch(`${baseUrl}${route}`);
+    assert.equal(anon.status, 401, route);
+    assert.match(anon.headers.get('www-authenticate') || '', /Basic realm=/);
+    assert.equal(anon.headers.get('access-control-allow-origin'), null);
+    const wrong = await fetch(`${baseUrl}${route}`, { headers: { Authorization: bad } });
+    assert.equal(wrong.status, 401, route);
+    const ok = await fetch(`${baseUrl}${route}`, { headers: { Authorization: auth } });
+    assert.equal(ok.status, 200, route);
+  }
+  const health = await fetch(`${baseUrl}/health`);
+  assert.equal(health.status, 200);
+  const id = 'inst-auth';
+  const now = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const post = await fetch(`${baseUrl}/v1/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ installationId: id, events: [ev('motion_enabled', now)] }),
+  });
+  assert.equal(post.status, 200);
+  assert.equal(post.headers.get('access-control-allow-origin'), '*');
+});
+
 // ===========================================================================
 // 3. Overview за разные периоды
 // ===========================================================================
@@ -1017,7 +1078,7 @@ test('store: повреждённые JSON-файлы не роняют иниц
 // 5. HTTP-интеграция
 // ===========================================================================
 
-async function startServer(t, { dataDir, clock } = {}) {
+async function startServer(t, { dataDir, clock, adminUser, adminPassword } = {}) {
   const dir = dataDir || (await makeTempDir(t, 'collagen-analytics-http-'));
   const fakeClock = clock || { now: Date.UTC(2026, 5, 15, 12, 0, 0) };
   const logs = [];
@@ -1031,6 +1092,8 @@ async function startServer(t, { dataDir, clock } = {}) {
     now: () => fakeClock.now,
     logger,
     publicDir: path.join(__dirname, 'public'),
+    ...(adminUser !== undefined ? { adminUser } : {}),
+    ...(adminPassword !== undefined ? { adminPassword } : {}),
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1075,13 +1138,12 @@ test('HTTP: health, CORS/OPTIONS, приём событий, рейтинги и
   const health = await fetch(`${baseUrl}/health`);
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true });
-  assert.equal(health.headers.get('access-control-allow-origin'), '*');
-  assert.equal(health.headers.get('access-control-allow-methods'), 'POST, GET, OPTIONS');
-  assert.equal(health.headers.get('access-control-allow-headers'), 'Content-Type');
+  // CORS — только для публичного /v1/*, панель и API не отдают CORS-заголовки.
+  assert.equal(health.headers.get('access-control-allow-origin'), null);
   assert.equal(health.headers.get('cache-control'), 'no-store');
 
   // --- OPTIONS preflight ---
-  for (const route of ['/v1/events', '/v1/ratings', '/api/overview', '/anything-else']) {
+  for (const route of ['/v1/events', '/v1/ratings']) {
     const pre = await fetch(`${baseUrl}${route}`, {
       method: 'OPTIONS',
       headers: { Origin: 'http://tauri.localhost', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' },
@@ -1091,6 +1153,14 @@ test('HTTP: health, CORS/OPTIONS, приём событий, рейтинги и
     assert.equal(pre.headers.get('access-control-allow-methods'), 'POST, GET, OPTIONS');
     assert.equal(pre.headers.get('access-control-allow-headers'), 'Content-Type');
     assert.equal(await pre.text(), '');
+  }
+  for (const route of ['/api/overview', '/anything-else']) {
+    const pre = await fetch(`${baseUrl}${route}`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://evil.example', 'Access-Control-Request-Method': 'GET' },
+    });
+    assert.equal(pre.status, 204, `OPTIONS ${route}`);
+    assert.equal(pre.headers.get('access-control-allow-origin'), null);
   }
 
   // --- POST /v1/events ---
@@ -1242,7 +1312,7 @@ test('HTTP: валидация, битый JSON, лимит размера те�
   // 404, 405.
   const notFound = await fetch(`${baseUrl}/nope`);
   assert.equal(notFound.status, 404);
-  assert.equal(notFound.headers.get('access-control-allow-origin'), '*');
+  assert.equal(notFound.headers.get('access-control-allow-origin'), null);
   assert.equal((await fetch(`${baseUrl}/api/overview/extra`)).status, 404);
 
   const wrongMethod = await fetch(`${baseUrl}/v1/events`);
@@ -1293,7 +1363,7 @@ test('HTTP: /api/overview за все периоды, статика и защи
   // По умолчанию — 30d.
   const def = await fetch(`${baseUrl}/api/overview`);
   assert.equal(def.status, 200);
-  assert.equal(def.headers.get('access-control-allow-origin'), '*');
+  assert.equal(def.headers.get('access-control-allow-origin'), null);
   assert.equal(def.headers.get('cache-control'), 'no-store');
   const defJson = await def.json();
   assert.equal(defJson.period.id, '30d');

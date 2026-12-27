@@ -9,7 +9,9 @@ import type {
 import { exportStill, exportVideo, ExportCancelledError } from '../export';
 import { exportLive, type ExportLiveOptions } from '../export/live';
 import { useAnalyticsStore } from './analyticsStore';
+import { useEditorStore } from './editorStore';
 import { trackEvent } from '../lib/analytics';
+import { translateNow } from '../i18n';
 
 export type ExportJobSpec =
   | {
@@ -115,6 +117,10 @@ async function pumpQueue(): Promise<void> {
           result,
           progress: { phase: 'done', ratio: 1 },
         });
+        useEditorStore.getState().showToast(
+          translateNow('export.toastDone', { name: result.fileName || next.spec.displayName }),
+          'success',
+        );
         trackEvent('export_success', next.spec.analytics ?? {});
         useAnalyticsStore.getState().noteExportDone();
       } catch (err) {
@@ -124,10 +130,18 @@ async function pumpQueue(): Promise<void> {
             progress: { phase: 'cancelled', ratio: 0 },
           });
         } else {
+          const message = err instanceof Error ? err.message : String(err);
           patchJob(next.id, {
             status: 'error',
-            error: err instanceof Error ? err.message : String(err),
+            error: message,
           });
+          useEditorStore.getState().showToast(
+            translateNow('export.toastFailed', {
+              name: next.spec.displayName,
+              error: message.length > 160 ? `${message.slice(0, 157)}…` : message,
+            }),
+            'error',
+          );
         }
       } finally {
         controllers.delete(next.id);

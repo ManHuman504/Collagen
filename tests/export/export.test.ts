@@ -498,7 +498,7 @@ describe('exportVideo: Tauri-путь', () => {
     // Диалог сохранения.
     const saveOpts = mockState.save.mock.calls[0][0];
     expect(saveOpts.defaultPath).toBe('ролик.mp4');
-    expect(saveOpts.filters).toEqual([{ name: 'Видео MP4', extensions: ['mp4'] }]);
+    expect(saveOpts.filters).toEqual([{ name: 'MP4', extensions: ['mp4'] }]);
 
     // Размеры и начало задания.
     const begin = calls.find((c) => c.cmd === 'video_begin')!;
@@ -595,7 +595,7 @@ describe('exportVideo: Tauri-путь', () => {
     expect(toBlobCalls.length).toBe(30);
     expect(toBlobCalls.every((c) => c.type === 'image/jpeg' && c.quality === 0.92)).toBe(true);
     expect(mockState.save.mock.calls[0][0].filters).toEqual([
-      { name: 'Видео WebM', extensions: ['webm'] },
+      { name: 'WEBM', extensions: ['webm'] },
     ]);
   });
 
@@ -609,7 +609,7 @@ describe('exportVideo: Tauri-путь', () => {
     expect(result).toEqual({ fileName: 'гифка.gif', path: '/tmp/гифка.gif' });
     expect(mockState.save.mock.calls[0][0].defaultPath).toBe('гифка.gif');
     expect(mockState.save.mock.calls[0][0].filters).toEqual([
-      { name: 'Анимация GIF', extensions: ['gif'] },
+      { name: 'GIF', extensions: ['gif'] },
     ]);
     const finish = calls.find((c) => c.cmd === 'video_finish')!;
     expect(finish.args).toMatchObject({ outputPath: '/tmp/гифка.gif', format: 'gif' });
@@ -672,6 +672,49 @@ describe('exportVideo: Tauri-путь', () => {
     const cancel = calls.find((c) => c.cmd === 'video_cancel')!;
     expect(cancel.args.jobId).toBe(begin.args.jobId);
     expect(calls.some((c) => c.cmd === 'video_finish')).toBe(false);
+    expect(progress[progress.length - 1]).toEqual({ phase: 'cancelled', ratio: 0 });
+  });
+
+  it('отмена во время кодирования: вызывает video_cancel и завершается ExportCancelledError', async () => {
+    const controller = new AbortController();
+    const calls: InvokeCall[] = [];
+    let finishReject: ((e: Error) => void) | null = null;
+    let markFinishStarted: () => void = () => {};
+    const finishStarted = new Promise<void>((resolve) => {
+      markFinishStarted = resolve;
+    });
+    mockState.save.mockResolvedValue('/tmp/ролик.mp4');
+    mockState.invoke.mockImplementation(async (cmd: string, args: Record<string, unknown> = {}) => {
+      calls.push({ cmd, args });
+      if (cmd === 'video_begin' || cmd === 'video_push_frame' || cmd === 'video_cancel') {
+        if (cmd === 'video_cancel' && finishReject) {
+          // Имитируем Rust: отмена убивает ffmpeg, и video_finish завершается ошибкой.
+          finishReject(new Error('Экспорт отменён'));
+        }
+        return cmd === 'video_push_frame' ? calls.filter((c) => c.cmd === 'video_push_frame').length : null;
+      }
+      if (cmd === 'video_finish') {
+        markFinishStarted();
+        return await new Promise<void>((_resolve, reject) => {
+          finishReject = reject;
+        });
+      }
+      throw new Error(`Unexpected invoke: ${cmd}`);
+    });
+    const progress: ExportProgress[] = [];
+    const pending = exportVideo(
+      makeDynamicProject({ duration: 0.1, frameAspect: 1 }),
+      { format: 'mp4', width: 320, fps: 30, fileName: 'ролик' },
+      (p) => progress.push(p),
+      controller.signal,
+    );
+    await finishStarted;
+    controller.abort();
+    await expect(pending).rejects.toBeInstanceOf(ExportCancelledError);
+    const begin = calls.find((c) => c.cmd === 'video_begin')!;
+    const cancels = calls.filter((c) => c.cmd === 'video_cancel');
+    expect(cancels.length).toBeGreaterThanOrEqual(1);
+    expect(cancels.every((c) => c.args.jobId === begin.args.jobId)).toBe(true);
     expect(progress[progress.length - 1]).toEqual({ phase: 'cancelled', ratio: 0 });
   });
 

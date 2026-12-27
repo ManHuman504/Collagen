@@ -39,7 +39,9 @@ function pickTickStep(duration: number): number {
 export function Timeline() {
   const { t } = useT();
   const project = useEditorStore((s) => s.project);
-  const playhead = useEditorStore((s) => s.playhead);
+  // Во время воспроизведения обновляем таймлайн с шагом 0.1 с: время в подписи
+  // показывается с десятыми, а React не перерисовывает таймлайн на каждом rAF.
+  const playhead = useEditorStore((s) => (s.playing ? Math.round(s.playhead * 10) / 10 : s.playhead));
   const playing = useEditorStore((s) => s.playing);
   const loop = useEditorStore((s) => s.loop);
   const selectedCellIds = useEditorStore((s) => s.selectedCellIds);

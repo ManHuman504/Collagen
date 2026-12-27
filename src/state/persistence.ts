@@ -117,7 +117,9 @@ export async function deleteMediaBlob(id: string): Promise<void> {
   if (!db) return;
   try {
     const tx = db.transaction(STORE_MEDIA, 'readwrite');
-    tx.objectStore(STORE_MEDIA).delete(id);
+    const store = tx.objectStore(STORE_MEDIA);
+    store.delete(id);
+    store.delete(motionBlobKey(id));
   } catch {
     /* noop */
   }
@@ -145,10 +147,22 @@ function serializeProject(project: Project): Project {
   };
 }
 
+let preserveRecoveryBackup = false;
+
+/** Отмечает, что стартовый проект не удалось прочитать: перед первой перезаписью сохраним копию. */
+export function markLoadFailed(): void {
+  preserveRecoveryBackup = true;
+}
+
 /** Persists the current project (without ephemeral blob URLs) into IndexedDB. */
 export async function saveProject(project: Project): Promise<boolean> {
   if (typeof indexedDB === 'undefined') return false;
   try {
+    if (preserveRecoveryBackup) {
+      const previous = await kvGet<unknown>(PROJECT_KEY);
+      if (previous) await kvSet(`${PROJECT_KEY}:recovery`, previous);
+      preserveRecoveryBackup = false;
+    }
     return await kvSet(PROJECT_KEY, serializeProject(project));
   } catch {
     return false;
@@ -162,6 +176,7 @@ export async function loadProject(): Promise<Project | null> {
 
   const restoredMedia: MediaAsset[] = [];
   const missing = new Set<string>();
+  let migrationChanged = false;
   for (const meta of saved.media ?? []) {
     const blob = await getMediaBlob(meta.id);
     if (!blob) {
@@ -170,37 +185,48 @@ export async function loadProject(): Promise<Project | null> {
     }
     let restoredBlob = blob;
     let live = meta.live;
+    const checked = meta.motionChecked === true;
+    let needsCheck = false;
     if (live) {
       const motionBlob = await getMediaBlob(motionBlobKey(meta.id));
       if (motionBlob) {
         live = { ...live, videoUrl: URL.createObjectURL(motionBlob) };
       } else {
+        // В saved-метаданных остался старый live, но ролика нет — это обычный кадр.
         live = undefined;
       }
-    } else if (meta.kind === 'image' && /\.(jpe?g)$/i.test(meta.name)) {
+    } else if (meta.kind === 'image' && /\.(jpe?g)$/i.test(meta.name) && !checked) {
       // Миграция старых проектов: Android Motion Photo раньше мог сохраниться
-      // как обычный JPEG (встроенный MP4 не отделялся). Извлекаем ролик сейчас,
+      // как обычный JPEG (встроенный MP4 не отделялся). Извлекаем ролик один раз,
       // чтобы Live Photo снова анимировалась без повторного добавления файла.
+      needsCheck = true;
+      let motionUrl: string | null = null;
       try {
         const extracted = extractMotionPhoto(new Uint8Array(await blob.arrayBuffer()));
         if (extracted) {
           const rawMotion = new Blob([extracted.motion.slice()], { type: 'video/mp4' });
           const motion = await prepareVideoSmart(rawMotion, 'motion.mp4');
+          motionUrl = motion.url;
           const rawStill = new Blob([extracted.still.slice()], { type: blob.type || 'image/jpeg' });
           live = { videoUrl: motion.url, duration: motion.duration, source: 'android' };
           restoredBlob = rawStill;
           await saveMediaBlob(meta.id, rawStill);
           await saveMotionBlob(meta.id, motion.blob);
+          motionUrl = null; // URL теперь принадлежит asset.live
         }
-      } catch (err) {
+      } catch {
+        if (motionUrl) URL.revokeObjectURL(motionUrl);
         live = undefined;
       }
     }
+    const { live: _staleLive, ...metaRest } = meta;
     restoredMedia.push({
-      ...meta,
+      ...metaRest,
+      ...(checked || needsCheck ? { motionChecked: true } : {}),
       ...(live ? { live } : {}),
       url: URL.createObjectURL(restoredBlob),
     });
+    if (needsCheck) migrationChanged = true;
   }
 
   let cells = saved.cells ?? {};
@@ -221,13 +247,22 @@ export async function loadProject(): Promise<Project | null> {
   }
 
   try {
-    return {
+    const project: Project = {
       ...saved,
       media: restoredMedia,
       cells,
       mediaKeys,
       layoutKeys: [...saved.layoutKeys].sort((a, b) => a.time - b.time),
     };
+    if (migrationChanged) {
+      // Сохраняем флаг motionChecked, чтобы не сканировать все JPEG при каждом запуске.
+      try {
+        await kvSet(PROJECT_KEY, serializeProject(project));
+      } catch {
+        /* noop */
+      }
+    }
+    return project;
   } catch {
     return null;
   }
@@ -235,7 +270,7 @@ export async function loadProject(): Promise<Project | null> {
 
 // ---------------------------------------------------------------- save status
 
-export type SaveStatus = 'idle' | 'saving' | 'saved';
+export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 export const useSaveStatus = create<{ status: SaveStatus; setStatus: (status: SaveStatus) => void }>((set) => ({
   status: 'idle',

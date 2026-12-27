@@ -1,38 +1,47 @@
-# Чек-лист релиза «Коллагена»
+# Чек-лист релиза «Коллагена» 0.3.0
 
-Перед публикацией сборки заполните параметры в окружении (или в `src/config.ts`):
+## Переменные сборки
 
 | Переменная | Обязательно | Что это |
 | --- | --- | --- |
-| `VITE_ANALYTICS_ENDPOINT` | да, для аналитики | базовый URL развёрнутого сервера `analytics/server.mjs` (например, `https://analytics.example.org`), без `/v1/...`. Если пусто, приложение не отправляет аналитику (события не копятся). |
-| `VITE_DONATE_URL` | да, для кнопки «Поддержать» | ссылка на страницу донатов. Пока пусто — кнопка показывает уведомление «Ссылка на поддержку пока не добавлена». |
-| `VITE_PRIVACY_EMAIL` | рекомендуется | контакт для запросов по приватности; если пусто — в политике используется формулировка «контакты на странице проекта». |
+| `VITE_ANALYTICS_ENDPOINT` | да, для аналитики | базовый URL развёрнутого сервера `analytics/server.mjs` (без `/v1/...`). Если пусто, приложение не отправляет аналитику (события не копятся). |
+| `VITE_DONATE_URL` | когда появится ссылка | ссылка на страницу донатов. Пока пусто — кнопки поддержки в приложении скрыты. |
+| `VITE_PRIVACY_EMAIL` | рекомендуется | контакт для запросов по приватности; если пусто — в политике используется формулировка «контакты, опубликованные на странице проекта». |
 
 Пример `.env` для сборки:
 
 ```bash
-VITE_ANALYTICS_ENDPOINT=https://analytics.example.org
+VITE_ANALYTICS_ENDPOINT=https://analytics.130.61.214.30.sslip.io
 VITE_DONATE_URL=https://example.org/donate
 VITE_PRIVACY_EMAIL=privacy@example.org
 npm run build:app
 ```
 
-## Что уже готово в репозитории
+## Что готово в репозитории
 
-- [x] Иконки приложения и логотип из макета (`src-tauri/icons/*`, `src/assets/logo.png`, `public/favicon.png`); пересборка: `python3 scripts/gen_icons.py` (мастер — `src-tauri/icons/icon-1024.png`).
-- [x] Политика конфиденциальности: `docs/PRIVACY.md` и её копия в приложении (`Настройки → О приложении → Политика конфиденциальности`).
-- [x] Список изменений: `docs/RELEASE_NOTES.md` и экран «Что нового».
-- [x] Окно первого запуска: приветствие, «Что нового», «Поддержать проект», согласие на аналитику (по умолчанию выключена).
+- [x] Иконки и логотип (`src-tauri/icons/*`, `src/assets/logo*.png`, `public/favicon.png`, `analytics/public/logo.png`); пересборка: `python3 scripts/gen_icons.py`.
+- [x] Лицензия GPL-3.0-or-later (`LICENSE`), метаданные в `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `packaging/ru.kollagen.app.metainfo.xml`.
+- [x] AppStream metainfo (en/ru, категории Graphics + Photography, developer, release notes) и `.desktop`; валидируются `appstreamcli` и `desktop-file-validate`.
+- [x] Политика конфиденциальности: `docs/PRIVACY.md` и её копия в приложении (`Настройки → О приложении → Политика конфиденциальности`); честно описаны сроки хранения сырых событий и агрегатов.
+- [x] Список изменений: `docs/RELEASE_NOTES.md` и экран «Что нового» (0.3.0 + история 0.2.0).
+- [x] Окно первого запуска: приветствие, «Что нового», согласие на аналитику (по умолчанию выключена); кнопка поддержки показывается только при заданном `VITE_DONATE_URL`.
 - [x] Раздел «Аналитика» в настройках: включение/выключение, список собираемых данных, сервер, ID установки и его сброс.
-- [x] Оценка приложения (звёзды + отзыв) — показывается ненавязчиво после реального использования, отзыв уходит только по явному нажатию «Отправить».
-- [x] Сервер аналитики и Command Center: `analytics/` (`node analytics/server.mjs`, панель на `http://127.0.0.1:8788/`), инструкция — `analytics/README.md`.
+- [x] Оценка приложения (звёзды + отзыв) — показывается только при включённой аналитике и после реального использования; отзыв уходит только по явному нажатию «Отправить».
+- [x] Сервер аналитики и Command Center: `analytics/` (`node analytics/server.mjs`), CORS только для `/v1/*`, Basic Auth для панели и `/api/*`, защита от prototype pollution, права `0700/0600`.
+- [x] Reverse-proxy: `/v1/*` и админ-локация ограничены по частоте (`limit_req`), access-log отключён для HTTPS и HTTP-редиректа, Basic Auth на панели и `/api/*`.
 - [x] Retention: сырые события — 90 дней, реестр установок/агрегаты/оценки — 24 месяца.
-- [x] Версия 0.2.0 в `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src/config.ts`.
+- [x] Единая версия 0.3.0 в `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/config.ts`, `packaging/ru.kollagen.app.metainfo.xml`, документации.
+- [x] CSP в production-сборке (`tauri.conf.json`), ограничение размера/расширений сохраняемых файлов, приватные временные папки, лимиты импорта.
+- [x] Минимальные capability-разрешения (`dialog:allow-save`, `opener:allow-open-url` + `allow-default-urls`, события и управление окном).
+- [x] AppImage-сборка со статическим FFmpeg (`src-tauri/target/release/bundle/appimage/Collagen_0.3.0_amd64.AppImage`), `.deb` (`src-tauri/target/release/bundle/deb/`) и Flatpak-бандл (`packaging/flatpak/ru.kollagen.app-0.3.0-x86_64.flatpak`).
 
-## Что проверить перед публикацией
+## Что осталось сделать перед публикацией
 
-- [ ] Указать реальные `VITE_ANALYTICS_ENDPOINT`, `VITE_DONATE_URL`, `VITE_PRIVACY_EMAIL` и пересобрать.
-- [ ] Развернуть `analytics/server.mjs` за HTTPS- reverse-proxy; папка `analytics/data/` не должна попадать в публичный доступ.
-- [ ] Заменить демо-данные на сервере (`node analytics/seed.mjs --reset` не запускать на продакшене).
-- [ ] Проверить подпись/упаковку `.deb`/AppImage (`npm run tauri build`) и запуск на чистой системе с `ffmpeg`.
+- [ ] Прислать ссылку `VITE_DONATE_URL` (после этого пересобрать приложение и проверить кнопки поддержки).
+- [ ] Прислать `VITE_PRIVACY_EMAIL` (обновить `.env.production`, `docs/PRIVACY.md`, пересобрать).
+- [ ] **Flathub App ID:** `ru.kollagen.app` требует подтверждения владения доменом `kollagen.ru` (домен сейчас принадлежит другому сайту). Для отправки в Flathub нужно либо подтвердить свой домен, либо сменить app id на `io.github.ManHuman504.Collagen` (с миграцией `~/.local/share/ru.kollagen.app`) и пересобрать все пакеты.
+- [ ] Опубликовать исходный код на GitHub (сейчас локальный репозиторий без remote); в Flatpak-манифесте заменить `type: dir` на git-источник с тегом и commit SHA.
 - [ ] Проверить импорт Live Photo с реальных iPhone/Android и экспорт Motion Photo в целевых галереях (Google Photos / Samsung Gallery); Apple-пара JPG+MOV сохраняется с общим идентификатором, но её распознавание в «Фото» на iOS зависит от версии ОС и требует проверки на устройстве.
+- [ ] Проверка на чистой системе/чистом профиле: установка `.deb`, AppImage, Flatpak; запуск и экспорт MP4/WebM/GIF/Live Photo с `ffmpeg`.
+- [ ] Добавить скриншоты для Flathub (1248×702 и 624×351): базовый снимок экрана приветствия лежит в `packaging/screenshots/welcome-1248x702.png`; нужны снимки редактора с коллажем и экспорта.
+- [ ] Подписывать релизные артефакты и настроить автообновление (на будущее).

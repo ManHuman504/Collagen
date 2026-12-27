@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Коллаген
+Name[en]=Collagen
+GenericName=Live Collage Studio
+GenericName[ru]=Студия живого коллажа
+Comment=Create live collages, animated layouts and videos
+Comment[ru]=Создавайте живые коллажи, анимированные раскладки и видео
+Exec=collagen
+Icon=ru.kollagen.app
+Terminal=false
+Categories=Graphics;Photography;
+Keywords=collage;photo;video;animation;gif;live photo;motion;layout;
+Keywords[ru]=коллаж;фото;видео;анимация;гиф;живое фото;motion;раскладка;
+StartupNotify=true
+StartupWMClass=ru.kollagen.app

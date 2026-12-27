@@ -7,17 +7,63 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::State;
 
 /// Общее состояние экспорта видео: активные задания.
 #[derive(Default)]
 struct ExportState {
     jobs: Mutex<HashMap<String, VideoJob>>,
+    /// PID запущенных процессов ffmpeg по id задания (для отмены во время кодирования).
+    running: Arc<Mutex<HashMap<String, u32>>>,
+    /// Задания, отменённые пользователем (в том числе до регистрации PID ffmpeg).
+    cancelled: Arc<Mutex<HashSet<String>>>,
+}
+
+impl ExportState {
+    fn is_cancelled(&self, job_id: &str) -> bool {
+        self.cancelled
+            .lock()
+            .map(|set| set.contains(job_id))
+            .unwrap_or(false)
+    }
+
+    fn clear_cancelled(&self, job_id: &str) {
+        if let Ok(mut set) = self.cancelled.lock() {
+            set.remove(job_id);
+        }
+        if let Ok(mut run) = self.running.lock() {
+            run.remove(job_id);
+        }
+    }
+
+    fn mark_cancelled(&self, job_id: &str) {
+        if let Ok(mut set) = self.cancelled.lock() {
+            if set.len() < 1024 {
+                set.insert(job_id.to_owned());
+            }
+        }
+        if let Ok(mut run) = self.running.lock() {
+            if let Some(pid) = run.remove(job_id) {
+                terminate_pid(pid);
+            }
+        }
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as i32, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 #[derive(Clone)]
@@ -30,11 +76,149 @@ struct VideoJob {
     width: u32,
     #[allow(dead_code)]
     height: u32,
+    created: Instant,
 }
 
-/// Корень временных папок экспорта: `<tmp>/kollagen-export/<job_id>`.
+const MAX_VIDEO_SIDE: u32 = 8192;
+const MAX_VIDEO_FRAMES: u32 = 20_000;
+const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
+const MAX_TRANSCODE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_ACTIVE_JOBS: usize = 16;
+const MAX_SAVE_BYTES: usize = 1024 * 1024 * 1024;
+const SAVE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "pdf", "mp4", "webm", "gif", "mov"];
+const JOB_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Запускает ffmpeg с отслеживанием PID: отмена задания завершает процесс.
+async fn run_ffmpeg(
+    state: &ExportState,
+    job_id: &str,
+    args: Vec<String>,
+) -> Result<std::process::Output, String> {
+    if state.is_cancelled(job_id) {
+        return Err("Экспорт отменён".to_string());
+    }
+    let running = state.running.clone();
+    let cancelled = state.cancelled.clone();
+    let job_id_owned = job_id.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_cancelled = |cancelled: &Arc<Mutex<HashSet<String>>>| {
+            cancelled
+                .lock()
+                .map(|set| set.contains(&job_id_owned))
+                .unwrap_or(false)
+        };
+        if is_cancelled(&cancelled) {
+            return Err("Экспорт отменён".to_string());
+        }
+        let child = match ffmpeg_command()
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err("FFmpeg не найден. Установите ffmpeg и добавьте его в PATH, чтобы экспортировать видео.".to_string());
+            }
+            Err(e) => return Err(format!("Не удалось запустить ffmpeg: {e}")),
+        };
+        let pid = child.id();
+        {
+            let mut run = running
+                .lock()
+                .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+            if is_cancelled(&cancelled) {
+                terminate_pid(pid);
+            } else {
+                run.insert(job_id_owned.clone(), pid);
+            }
+        }
+        let output = child.wait_with_output();
+        if let Ok(mut run) = running.lock() {
+            run.remove(&job_id_owned);
+        }
+        if is_cancelled(&cancelled) {
+            return Err("Экспорт отменён".to_string());
+        }
+        output.map_err(|e| format!("Не удалось дождаться ffmpeg: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))?
+}
+
+/// Корень временных папок экспорта: `$XDG_RUNTIME_DIR/kollagen-export-<user>/<job_id>`
+/// (или `/tmp/...` с правами 0700, если XDG_RUNTIME_DIR не задан).
 fn export_root() -> PathBuf {
-    std::env::temp_dir().join("kollagen-export")
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let user: String = std::env::var("USER")
+        .unwrap_or_else(|_| "user".to_string())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let root = base.join(format!("kollagen-export-{user}"));
+    let _ = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root);
+    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    root
+}
+
+fn ffmpeg_program() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("KOLLAGEN_FFMPEG") {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("ffmpeg"),
+                dir.join("bin").join("ffmpeg"),
+                dir.join("..").join("bin").join("ffmpeg"),
+                dir.join("..").join("libexec").join("ffmpeg"),
+            ] {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("ffmpeg")
+}
+
+fn ffmpeg_command() -> Command {
+    Command::new(ffmpeg_program())
+}
+
+/// Записывает файл атомарно (временный файл рядом + rename) с правами 0600.
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(".{file_name}.{}.tmp", std::process::id());
+    let tmp = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    use std::io::Write as _;
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("Не удалось создать временный файл: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("Не удалось сбросить файл на диск: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Не удалось сохранить файл «{}»: {e}", path.to_string_lossy())
+    })
 }
 
 fn sanitize_job_id(job_id: &str) -> Result<&str, String> {
@@ -79,7 +263,18 @@ fn save_binary_file(path: String, base64_data: String) -> Result<(), String> {
         return Err("Не указан путь для сохранения файла".to_string());
     }
     let bytes = decode_base64(&base64_data)?;
+    if bytes.len() > MAX_SAVE_BYTES {
+        return Err("Файл слишком большой для сохранения".to_string());
+    }
     let target = PathBuf::from(&path);
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !SAVE_EXTENSIONS.contains(&ext.as_str()) {
+        return Err("Недопустимый формат сохраняемого файла".to_string());
+    }
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -90,18 +285,12 @@ fn save_binary_file(path: String, base64_data: String) -> Result<(), String> {
             })?;
         }
     }
-    fs::write(&target, &bytes).map_err(|e| {
-        format!(
-            "Не удалось сохранить файл «{}»: {e}",
-            target.to_string_lossy()
-        )
-    })?;
-    Ok(())
+    write_private_file(&target, &bytes)
 }
 
-/// Проверяет, что `ffmpeg` доступен в PATH.
+/// Проверяет, что `ffmpeg` доступен (встроенный рядом с приложением или в PATH).
 fn ensure_ffmpeg() -> Result<(), String> {
-    match Command::new("ffmpeg")
+    match ffmpeg_command()
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -130,22 +319,41 @@ fn video_begin(
     state: State<'_, ExportState>,
 ) -> Result<(), String> {
     let id = sanitize_job_id(&job_id)?.to_owned();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_VIDEO_SIDE || height > MAX_VIDEO_SIDE {
         return Err("Некорректный размер видео".to_string());
     }
     ensure_ffmpeg()?;
-
-    let dir = export_root().join(&id);
-    if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .map_err(|e| format!("Не удалось очистить временную папку: {e}"))?;
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
 
     let mut jobs = state
         .jobs
         .lock()
         .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
+    let expired: Vec<String> = jobs
+        .iter()
+        .filter(|(_, job)| job.created.elapsed() > JOB_TTL)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in expired {
+        if let Some(job) = jobs.remove(&key) {
+            remove_dir_if_exists(&job.dir);
+        }
+        state.clear_cancelled(&key);
+    }
+    if jobs.len() >= MAX_ACTIVE_JOBS {
+        return Err("Слишком много одновременных заданий экспорта".to_string());
+    }
+    state.clear_cancelled(&id);
+    let dir = export_root().join(&id);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|e| format!("Не удалось очистить временную папку: {e}"))?;
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+
     jobs.insert(
         job_id,
         VideoJob {
@@ -153,6 +361,7 @@ fn video_begin(
             count: 0,
             width,
             height,
+            created: Instant::now(),
         },
     );
     Ok(())
@@ -170,6 +379,9 @@ fn video_push_frame(
     if bytes.is_empty() {
         return Err("Пустой кадр видео".to_string());
     }
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err("Слишком большой кадр видео".to_string());
+    }
 
     let mut jobs = state
         .jobs
@@ -178,9 +390,12 @@ fn video_push_frame(
     let job = jobs
         .get_mut(&job_id)
         .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?;
+    if job.count >= MAX_VIDEO_FRAMES {
+        return Err("Слишком много кадров видео".to_string());
+    }
 
     let frame_path = job.dir.join(format!("frame_{:06}.jpg", job.count));
-    fs::write(&frame_path, &bytes)
+    write_private_file(&frame_path, &bytes)
         .map_err(|e| format!("Не удалось записать кадр {}: {e}", job.count))?;
     job.count += 1;
     Ok(job.count)
@@ -212,6 +427,8 @@ fn ffmpeg_args_ex(
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
+        "-protocol_whitelist".into(),
+        "file,pipe".into(),
     ];
     if let Some(dur) = still_duration {
         // Статичный коллаж: одно JPEG-изображение зацикливается на всю длительность.
@@ -327,6 +544,8 @@ fn ffmpeg_args(
 
 /// Собственно кодирование: запускает ffmpeg в блокирующем пуле и проверяет результат.
 async fn encode_video_ex(
+    state: &ExportState,
+    job_id: &str,
     job: &VideoJob,
     output_path: &str,
     format: &str,
@@ -342,52 +561,72 @@ async fn encode_video_ex(
     }
 
     let out = PathBuf::from(output_path);
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Не удалось создать папку «{}»: {e}",
-                    parent.to_string_lossy()
-                )
-            })?;
-        }
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Не удалось создать папку «{}»: {e}",
+                parent.to_string_lossy()
+            )
+        })?;
     }
-    // Убираем возможный старый файл, чтобы не принять его за результат.
-    if out.exists() {
-        let _ = fs::remove_file(&out);
+    // Пишем во временный файл рядом с итоговым (с тем же расширением, чтобы ffmpeg
+    // понял формат) и переименовываем только после успеха: отмена/ошибка не оставит
+    // пользователю битый файл и не удалит прежний.
+    let stem = out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Некорректный путь сохранения видео".to_string())?;
+    let ext = out
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format.trim().to_ascii_lowercase());
+    let tmp_name = format!(".{stem}.{}.part.{ext}", std::process::id());
+    let tmp_out = match parent {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    if tmp_out.exists() {
+        let _ = fs::remove_file(&tmp_out);
     }
+    let tmp_str = tmp_out.to_string_lossy().to_string();
 
-    let (pattern, args) = if still_duration.is_some() {
+    let args = if still_duration.is_some() {
         let still = job.dir.join("frame_000000.jpg");
         let still_str = still.to_string_lossy().to_string();
-        let args = ffmpeg_args_ex(format, fps, quality, &still_str, output_path, still_duration)?;
-        (still, args)
+        ffmpeg_args_ex(format, fps, quality, &still_str, &tmp_str, still_duration)?
     } else {
         let pattern = job.dir.join("frame_%06d.jpg");
         let pattern_str = pattern.to_string_lossy().to_string();
-        let args = ffmpeg_args_ex(format, fps, quality, &pattern_str, output_path, None)?;
-        (pattern, args)
+        ffmpeg_args_ex(format, fps, quality, &pattern_str, &tmp_str, None)?
     };
-    let _ = pattern;
 
-    let output = tauri::async_runtime::spawn_blocking(move || {
-        Command::new("ffmpeg")
-            .args(&args)
-            .stdin(Stdio::null())
-            .output()
-    })
-    .await
-    .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))?;
+    let cleanup_tmp = || {
+        let _ = fs::remove_file(&tmp_out);
+    };
 
-    let output = match output {
+    if state.is_cancelled(job_id) {
+        cleanup_tmp();
+        return Err("Экспорт отменён".to_string());
+    }
+
+    let output = match run_ffmpeg(state, job_id, args).await {
         Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err("FFmpeg не найден. Установите ffmpeg и добавьте его в PATH, чтобы экспортировать видео.".to_string());
+        Err(e) => {
+            cleanup_tmp();
+            return Err(e);
         }
-        Err(e) => return Err(format!("Не удалось запустить ffmpeg: {e}")),
     };
+
+    if state.is_cancelled(job_id) {
+        cleanup_tmp();
+        return Err("Экспорт отменён".to_string());
+    }
 
     if !output.status.success() {
+        cleanup_tmp();
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
         let detail: String = if stderr.is_empty() {
@@ -403,21 +642,35 @@ async fn encode_video_ex(
         return Err(format!("Ошибка кодирования видео (ffmpeg): {detail}"));
     }
 
-    match fs::metadata(&out) {
+    let size_ok = match fs::metadata(&tmp_out) {
         Ok(meta) if meta.len() > 0 => Ok(()),
         Ok(_) => Err("ffmpeg завершился успешно, но итоговый файл пуст".to_string()),
         Err(_) => Err("ffmpeg завершился успешно, но итоговый файл не был создан".to_string()),
+    };
+    if let Err(e) = size_ok {
+        cleanup_tmp();
+        return Err(e);
     }
+    if let Err(e) = fs::rename(&tmp_out, &out) {
+        cleanup_tmp();
+        return Err(format!(
+            "Не удалось сохранить видео «{}»: {e}",
+            out.to_string_lossy()
+        ));
+    }
+    Ok(())
 }
 
 async fn encode_video(
+    state: &ExportState,
+    job_id: &str,
     job: &VideoJob,
     output_path: &str,
     format: &str,
     fps: u32,
     quality: f64,
 ) -> Result<(), String> {
-    encode_video_ex(job, output_path, format, fps, quality, None).await
+    encode_video_ex(state, job_id, job, output_path, format, fps, quality, None).await
 }
 
 /// Завершает задание: кодирует накопленные кадры в итоговый файл и убирает временную папку.
@@ -440,13 +693,14 @@ async fn video_finish(
             .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
     };
 
-    let result = encode_video(&job, &output_path, &format, fps, quality).await;
+    let result = encode_video(&state, &job_id, &job, &output_path, &format, fps, quality).await;
 
     // Временные кадры и запись о задании удаляем в любом случае.
     remove_dir_if_exists(&job.dir);
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.remove(&job_id);
     }
+    state.clear_cancelled(&job_id);
     result
 }
 
@@ -471,24 +725,27 @@ async fn video_finish_still(
             .cloned()
             .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
     };
-    if duration <= 0.0 || !duration.is_finite() {
-        return Err("Некорректная длительность видео".to_string());
-    }
-
-    let result = encode_video_ex(
-        &job,
-        &output_path,
-        &format,
-        fps,
-        quality,
-        Some(duration),
-    )
-    .await;
+    let result = if duration <= 0.0 || !duration.is_finite() {
+        Err("Некорректная длительность видео".to_string())
+    } else {
+        encode_video_ex(
+            &state,
+            &job_id,
+            &job,
+            &output_path,
+            &format,
+            fps,
+            quality,
+            Some(duration),
+        )
+        .await
+    };
 
     remove_dir_if_exists(&job.dir);
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.remove(&job_id);
     }
+    state.clear_cancelled(&job_id);
     result
 }
 
@@ -540,51 +797,34 @@ async fn video_finish_base64(
             .ok_or_else(|| "Задание экспорта видео не найдено".to_string())?
     };
     let fmt = format.trim().to_ascii_lowercase();
-    let ext = match fmt.as_str() {
-        "mp4" => "mp4",
-        "mov" => "mov",
-        other => return Err(format!("Неподдерживаемый формат Live Photo: {other}")),
-    };
-    if job.count == 0 {
-        remove_dir_if_exists(&job.dir);
-        if let Ok(mut jobs) = state.jobs.lock() {
-            jobs.remove(&job_id);
-        }
-        return Err("Не отрисовано ни одного кадра".to_string());
-    }
-    let output_path = job.dir.join(format!("live-output.{ext}"));
-    let pattern = job.dir.join("frame_%06d.jpg").to_string_lossy().to_string();
-    let args = live_ffmpeg_args(
-        &fmt,
-        fps,
-        quality,
-        &pattern,
-        &output_path.to_string_lossy(),
-        identifier.as_deref(),
-    );
-    let result: Result<String, String> = match args {
-        Err(e) => Err(e),
-        Ok(args) => {
-            let out_path = output_path.clone();
-            let output = tauri::async_runtime::spawn_blocking(move || {
-                Command::new("ffmpeg")
-                    .args(&args)
-                    .stdin(Stdio::null())
-                    .output()
-            })
-            .await
-            .map_err(|e| format!("Не удалось дождаться завершения ffmpeg: {e}"))
-            .and_then(|res| match res {
-                Ok(o) => Ok(o),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Err("FFmpeg не найден. Установите ffmpeg и добавьте его в PATH.".to_string())
+    let result: Result<String, String> = if job.count == 0 {
+        Err("Не отрисовано ни одного кадра".to_string())
+    } else if fmt != "mp4" && fmt != "mov" {
+        Err(format!("Неподдерживаемый формат Live Photo: {fmt}"))
+    } else {
+        let ext = if fmt == "mov" { "mov" } else { "mp4" };
+        let output_path = job.dir.join(format!("live-output.{ext}"));
+        let pattern = job.dir.join("frame_%06d.jpg").to_string_lossy().to_string();
+        match live_ffmpeg_args(
+            &fmt,
+            fps,
+            quality,
+            &pattern,
+            &output_path.to_string_lossy(),
+            identifier.as_deref(),
+        ) {
+            Err(e) => Err(e),
+            Ok(args) => match run_ffmpeg(&state, &job_id, args).await {
+                Ok(output) if output.status.success() => {
+                    if state.is_cancelled(&job_id) {
+                        Err("Экспорт отменён".to_string())
+                    } else {
+                        fs::read(&output_path)
+                            .map(|bytes| BASE64.encode(bytes))
+                            .map_err(|e| format!("Не удалось прочитать закодированный файл: {e}"))
+                    }
                 }
-                Err(e) => Err(format!("Не удалось запустить ffmpeg: {e}")),
-            })
-            .and_then(|output| {
-                if output.status.success() {
-                    Ok(())
-                } else {
+                Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     let detail: String = stderr.trim().chars().take(1200).collect();
                     Err(format!(
@@ -596,13 +836,8 @@ async fn video_finish_base64(
                         }
                     ))
                 }
-            });
-            match output {
-                Ok(()) => fs::read(&out_path)
-                    .map(|bytes| BASE64.encode(bytes))
-                    .map_err(|e| format!("Не удалось прочитать закодированный файл: {e}")),
                 Err(e) => Err(e),
-            }
+            },
         }
     };
 
@@ -610,10 +845,11 @@ async fn video_finish_base64(
     if let Ok(mut jobs) = state.jobs.lock() {
         jobs.remove(&job_id);
     }
+    state.clear_cancelled(&job_id);
     result
 }
 
-/// Отменяет задание: удаляет временные кадры и запись о задании.
+/// Отменяет задание: завершает работающий ffmpeg, удаляет временные кадры и запись о задании.
 #[tauri::command]
 fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), String> {
     let removed = {
@@ -623,14 +859,19 @@ fn video_cancel(job_id: String, state: State<'_, ExportState>) -> Result<(), Str
             .map_err(|_| "Состояние экспорта заблокировано".to_string())?;
         jobs.remove(&job_id)
     };
-    match removed {
-        Some(job) => remove_dir_if_exists(&job.dir),
-        None => {
-            // Задания может не быть в памяти — всё равно подчистим папку, если id корректен.
-            if let Ok(id) = sanitize_job_id(&job_id) {
-                remove_dir_if_exists(&export_root().join(id));
-            }
+    let has_running = state
+        .running
+        .lock()
+        .map(|run| run.contains_key(&job_id))
+        .unwrap_or(false);
+    if removed.is_some() || has_running {
+        state.mark_cancelled(&job_id);
+        if let Some(job) = removed {
+            remove_dir_if_exists(&job.dir);
         }
+    } else if let Ok(id) = sanitize_job_id(&job_id) {
+        // Задания может не быть в памяти — всё равно подчистим папку, если id корректен.
+        remove_dir_if_exists(&export_root().join(id));
     }
     Ok(())
 }
@@ -648,16 +889,25 @@ async fn transcode_video_base64(input_base64: String) -> Result<String, String> 
     if bytes.is_empty() {
         return Err("Пустой видеофайл для перекодирования".to_string());
     }
+    if bytes.len() > MAX_TRANSCODE_BYTES {
+        return Err("Видеофайл слишком большой для перекодирования".to_string());
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = export_root().join(format!("transcode_{stamp}_{}", std::process::id()));
-    fs::create_dir_all(&dir)
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
         .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
     let input = dir.join("input.bin");
     let output = dir.join("output.mp4");
-    fs::write(&input, &bytes).map_err(|e| format!("Не удалось записать видео: {e}"))?;
+    if let Err(e) = write_private_file(&input, &bytes) {
+        remove_dir_if_exists(&dir);
+        return Err(format!("Не удалось записать видео: {e}"));
+    }
 
     let input_s = input.to_string_lossy().to_string();
     let output_s = output.to_string_lossy().to_string();
@@ -666,6 +916,8 @@ async fn transcode_video_base64(input_base64: String) -> Result<String, String> 
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file,pipe".to_string(),
         "-i".to_string(),
         input_s,
         "-map".to_string(),
@@ -687,7 +939,7 @@ async fn transcode_video_base64(input_base64: String) -> Result<String, String> 
     ];
 
     let result = tauri::async_runtime::spawn_blocking(move || {
-        Command::new("ffmpeg")
+        ffmpeg_command()
             .args(&args)
             .stdin(Stdio::null())
             .output()
@@ -727,6 +979,8 @@ fn get_system_info() -> SystemInfo {
 
 /// Максимальный размер файла, который можно перетащить в окно (защита от переполнения памяти).
 const MAX_DROPPED_FILE_BYTES: u64 = 320 * 1024 * 1024;
+const MAX_DROPPED_TOTAL_BYTES: u64 = 384 * 1024 * 1024;
+const MAX_DROPPED_FILES: usize = 32;
 
 #[derive(serde::Serialize)]
 struct DroppedFileData {
@@ -748,21 +1002,42 @@ struct DroppedFilesResult {
 fn read_dropped_files(paths: Vec<String>) -> Result<DroppedFilesResult, String> {
     let mut files = Vec::new();
     let mut failed = Vec::new();
+    let mut total_bytes: u64 = 0;
     for raw in paths {
         let path = PathBuf::from(&raw);
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| raw.clone());
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_DROPPED_FILE_BYTES => {
-                match fs::read(&path) {
-                    Ok(bytes) => files.push(DroppedFileData {
-                        name,
-                        base64: BASE64.encode(bytes),
-                    }),
-                    Err(_) => failed.push(name),
-                }
+        if files.len() >= MAX_DROPPED_FILES {
+            failed.push(name);
+            continue;
+        }
+        // symlink_metadata не следует по ссылкам: не читаем произвольные файлы через подсунутую ссылку.
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                failed.push(name);
+                continue;
+            }
+        };
+        let remaining = MAX_DROPPED_TOTAL_BYTES.saturating_sub(total_bytes);
+        let allowed = MAX_DROPPED_FILE_BYTES.min(remaining);
+        if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > allowed {
+            failed.push(name);
+            continue;
+        }
+        match fs::read(&path) {
+            Ok(bytes)
+                if !bytes.is_empty()
+                    && bytes.len() as u64 <= MAX_DROPPED_FILE_BYTES
+                    && total_bytes + bytes.len() as u64 <= MAX_DROPPED_TOTAL_BYTES =>
+            {
+                total_bytes += bytes.len() as u64;
+                files.push(DroppedFileData {
+                    name,
+                    base64: BASE64.encode(bytes),
+                });
             }
             _ => failed.push(name),
         }
@@ -776,11 +1051,14 @@ fn read_dropped_files(paths: Vec<String>) -> Result<DroppedFilesResult, String> 
 /// внешние сайты — приложение не должно «уезжать» из своего интерфейса.
 fn is_allowed_navigation(url: &tauri::Url) -> bool {
     match url.scheme() {
-        "tauri" | "about" => true,
-        "http" | "https" => matches!(
-            url.host_str(),
-            Some("tauri.localhost") | Some("localhost") | Some("127.0.0.1")
-        ),
+        "tauri" => url.host_str() == Some("localhost"),
+        "about" => url.as_str() == "about:blank",
+        "http" | "https" => {
+            url.host_str() == Some("tauri.localhost")
+                || (cfg!(debug_assertions)
+                    && url.scheme() == "http"
+                    && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1")))
+        }
         _ => false,
     }
 }
@@ -829,6 +1107,9 @@ mod webkit_damage {
             return;
         }
         let found = (0..length(list)).map(|i| get(list, i)).find(|feature| {
+            if feature.is_null() {
+                return false;
+            }
             let name = id(*feature);
             !name.is_null() && CStr::from_ptr(name).to_bytes() == identifier.as_bytes()
         });
@@ -962,6 +1243,7 @@ mod tests {
     fn builds_mp4_args_with_expected_crf() {
         let args = ffmpeg_args("mp4", 30, 0.85, "/tmp/frame_%06d.jpg", "/tmp/out.mp4").unwrap();
         let joined = args.join(" ");
+        assert!(joined.contains("-protocol_whitelist file,pipe"));
         assert!(joined.contains("-framerate 30"));
         assert!(joined.contains("-c:v libx264"));
         assert!(joined.contains("-crf 17"));
@@ -1066,5 +1348,66 @@ mod tests {
         assert_eq!(result.files[0].name, unique);
         assert_eq!(decode_base64(&result.files[0].base64).unwrap(), b"drop-me");
         assert_eq!(result.failed, vec!["collagen-file.png".to_string()]);
+    }
+
+    #[test]
+    fn saves_only_allowed_extensions_with_private_permissions() {
+        let path = std::env::temp_dir().join(format!(
+            "collagen-save-test-{}.png",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        save_binary_file(
+            path.to_string_lossy().into_owned(),
+            BASE64.encode(b"hello"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"hello");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_file(&path);
+
+        for bad in ["sh", "exe", "html", ""] {
+            let bad_path = format!(
+                "/tmp/collagen-save-test-{}.{}",
+                std::process::id(),
+                bad
+            );
+            let res = save_binary_file(bad_path.clone(), BASE64.encode(b"x"));
+            assert!(res.is_err(), "extension {bad} must be rejected");
+            assert!(!Path::new(&bad_path).exists());
+        }
+    }
+
+    #[test]
+    fn dropped_files_limits_and_symlinks() {
+        let unique = format!("collagen-drop-limit-{}.txt", std::process::id());
+        let file_path = std::env::temp_dir().join(&unique);
+        fs::write(&file_path, b"x").unwrap();
+
+        // 33 одинаковых пути: первые 32 принимаются, 33-й — в failed.
+        let paths: Vec<String> = (0..MAX_DROPPED_FILES + 1)
+            .map(|_| file_path.to_string_lossy().into_owned())
+            .collect();
+        let result = read_dropped_files(paths).unwrap();
+        assert_eq!(result.files.len(), MAX_DROPPED_FILES);
+        assert_eq!(result.failed.len(), 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = std::env::temp_dir().join(format!(
+                "collagen-drop-link-{}.txt",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&link);
+            symlink(&file_path, &link).unwrap();
+            let res = read_dropped_files(vec![link.to_string_lossy().into_owned()]).unwrap();
+            assert!(res.files.is_empty());
+            assert_eq!(res.failed.len(), 1);
+            let _ = fs::remove_file(&link);
+        }
+
+        let _ = fs::remove_file(&file_path);
     }
 }

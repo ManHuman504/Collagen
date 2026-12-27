@@ -28,7 +28,9 @@ ANALYTICS_PORT=8788 node analytics/server.mjs
 | --- | --- | --- |
 | `ANALYTICS_PORT` | `8788` | порт HTTP-сервера |
 | `ANALYTICS_HOST` | `127.0.0.1` | адрес прослушивания (сервер локальный; `0.0.0.0` — только осознанно) |
-| `ANALYTICS_DATA_DIR` | `analytics/data` | папка для `events.jsonl`, `ratings.jsonl`, `installs.json`, `aggregates.json`, `meta.json` |
+| `ANALYTICS_DATA_DIR` | `analytics/data` | папка для `events.jsonl`, `ratings.jsonl`, `installs.json`, `aggregates.json`, `meta.json` (создаётся с правами `0700`, файлы `0600`) |
+| `ANALYTICS_ADMIN_USER` | `admin` | логин Basic Auth для панели и `/api/*` (если задан пароль) |
+| `ANALYTICS_ADMIN_PASSWORD` | пусто | если задан — панель, статика и `/api/*` требуют Basic Auth; `/health` и `/v1/*` остаются публичными |
 
 При старте сервер поднимает данные из `data/`, применяет retention и далее раз в час повторяет очистку.
 Остановка — `Ctrl+C` (SIGINT/SIGTERM): сервер дожидается очереди записи и завершается.
@@ -41,12 +43,16 @@ ANALYTICS_PORT=8788 node analytics/server.mjs
 | `POST` | `/v1/events` | `200 {"ok":true,"accepted":N,"duplicates":M}`; `400` при ошибке валидации; `413` при теле > 256 КБ |
 | `POST` | `/v1/ratings` | `204 No Content`; `400` при ошибке валидации |
 | `GET` | `/api/overview?period=...` | `200` JSON (см. ниже); `period` по умолчанию `30d`; неизвестный период → `400` |
-| `OPTIONS` | любой путь | `204` (CORS preflight) |
+| `OPTIONS` | `/v1/*` | `204` (CORS preflight только для публичного приёма) |
 | `GET` | `/` и `/assets/...` | статика Command Center (HTML, JS, CSS, шрифты, favicon) |
 
-CORS на всех ответах: `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: POST, GET, OPTIONS`,
-`Access-Control-Allow-Headers: Content-Type` — чтобы Tauri webview мог отправлять события.
+CORS (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: POST, GET, OPTIONS`,
+`Access-Control-Allow-Headers: Content-Type`) отдаётся **только для `/v1/*`** — чтобы Tauri webview мог отправлять события и оценки.
+Панель, статика и `/api/overview` CORS-заголовков не имеют: браузерная страница с другого origin не прочитает статистику и отзывы.
 Cookie не выставляются. Ответы API отдаются с `Cache-Control: no-store`.
+
+Идентификаторы `__proto__`, `constructor`, `prototype` отклоняются (`400`), а реестр установок и агрегаты хранятся в
+объектах без прототипа — prototype pollution через `installationId` невозможна.
 
 Периоды: `24h`, `7d`, `30d`, `90d`, `6m` (183 дня), `1y` (365 дней), `all` (всё время в пределах хранения).
 
@@ -156,7 +162,8 @@ Cookie не выставляются. Ответы API отдаются с `Cach
 ## Приватность
 
 - **Не сохраняются и не логируются:** IP-адрес, `User-Agent`, заголовки запроса, cookie, имена файлов, пути, содержимое проектов.
-  В лог сервера попадают только метод, путь (без query), статус и длительность обработки.
+  В лог сервера попадают только метод, путь (без query), статус и длительность обработки. На reverse-proxy (nginx) для домена
+  аналитики отключён `access_log` и для HTTPS, и для HTTP-редиректа; журнал ошибок — только `crit`.
 - Принимаются только описанные поля; неизвестные ключи `props` отбрасываются, лишние поля верхнего уровня отклоняются.
 - `installationId` — случайный UUID, генерируемый приложением; он не привязан к личности и не объединяется с другими данными.
 - География определяется **только приблизительно по часовому поясу** (`tz`), страна и город не определяются.
@@ -272,21 +279,66 @@ node analytics/seed.mjs --days 30  # глубина истории 7..89 дне�
 валидацию и агрегацию. Без `--reset` скрипт откажется перезаписывать непустую папку данных.
 Папку можно переопределить переменной `ANALYTICS_DATA_DIR`.
 
+## Развёртывание (reverse-proxy)
+
+Сервер слушает `127.0.0.1:8788` и не должен быть доступен напрямую из интернета. Пример nginx-конфигурации:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=collagen_analytics:10m rate=300r/m;
+limit_req_zone $binary_remote_addr zone=collagen_admin:10m rate=10r/m;
+
+server {
+    listen 443 ssl http2;
+    server_name analytics.example.org;
+    ssl_certificate     /etc/letsencrypt/live/analytics.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/analytics.example.org/privkey.pem;
+    access_log off;
+    error_log /var/log/nginx/collagen-analytics.error.log crit;
+    client_max_body_size 300k;
+
+    location /v1/ {
+        limit_req zone=collagen_analytics burst=40 nodelay;
+        proxy_pass http://127.0.0.1:8788;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location / {
+        limit_req zone=collagen_admin burst=10 nodelay;
+        auth_basic "Collagen Command Center";
+        auth_basic_user_file /etc/nginx/.htpasswd-collagen-admin;
+        proxy_pass http://127.0.0.1:8788;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+server {
+    listen 80;
+    server_name analytics.example.org;
+    access_log off;
+    return 301 https://$host$request_uri;
+}
+```
+
+- `limit_req` обязателен и для `/v1/`, и для админ-локации (защита от перебора Basic Auth).
+- Можно дополнительно задать `ANALYTICS_ADMIN_PASSWORD` — встроенная Basic Auth станет вторым слоем защиты.
+- systemd-юнит: `User=collagen-analytics`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`,
+  `PrivateTmp=yes`, `ReadWritePaths=/var/lib/collagen-analytics/data`, `CapabilityBoundingSet=`, `MemoryMax=256M`, `UMask=0077`.
+
 ## Тесты
 
 ```bash
 node --test analytics/server.test.mjs
 ```
 
-22 теста (`node:test`), ~1.5 с:
+25 тестов (`node:test`), ~1.5 с:
 
 - валидация батчей, `props`, отзывов, рейтингов, `installationId`, `ts`, лимитов;
 - приём батча, дедупликация повторов (в т.ч. после перезапуска), реестр установок, дневные агрегаты, правила сессий и `activeSeconds`;
 - overview за `24h`, `7d`, `30d`, `90d`, `6m`, `1y`, `all` на сценарии из 5 установок с разной историей: активность, новые/возвращающиеся,
   удержание, использование по сырым событиям и по агрегатам, платформы/версии/регионы, оценки, временные ряды и `null`-бакеты;
 - prune: удаление сырых событий старше 90 дней, установок/агрегатов/оценок старше 24 месяцев, падение на агрегаты после prune;
-- HTTP-интеграция на случайном порту с временной папкой данных: `/health`, CORS/`OPTIONS`, приём событий и рейтингов (204),
-  приватность (IP/User-Agent не попадают в файлы и логи), битый JSON (400), лимит тела 256 КБ (413 для Content-Length и chunked),
+- HTTP-интеграция на случайном порту с временной папкой данных: `/health`, CORS только для `/v1/*`, приём событий и рейтингов (204),
+  приватность (IP/User-Agent не попадают в файлы и логи), встроенная Basic Auth, зарезервированные ID и права `0700/0600`, битый JSON (400), лимит тела 256 КБ (413 для Content-Length и chunked),
   404/405, `/api/overview` за все периоды, статика, CSP и защита от обхода путей;
 - `seed.mjs`: генерация демо-данных, отказ без `--reset`, осмысленность overview после seed.
 

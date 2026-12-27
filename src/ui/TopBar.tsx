@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   ArrowUpFromLine,
   Check,
+  CircleAlert,
   Copy,
   ExternalLink,
   Heart,
@@ -24,6 +25,8 @@ import { useT } from '../i18n';
 import { usePreferencesStore } from '../state/preferencesStore';
 import { resolveKeybindings, formatBinding } from '../lib/keybindings';
 import { useSaveStatus, clearMediaStore } from '../state/persistence';
+import { createEmptyProject } from '../state/projectOps';
+import { DEFAULT_FRAME_ASPECT } from '../domain/defaults';
 import { useContentModals } from '../state/contentStore';
 import { openDonate } from '../lib/support';
 import { DONATE_URL } from '../config';
@@ -143,25 +146,36 @@ export function TopBar() {
     return () => window.removeEventListener('keydown', onKey);
   }, [confirmNewOpen]);
 
-  const startNewProject = () => {
+  const startNewProject = async () => {
     setConfirmNewOpen(false);
     useEditorStore.getState().resetProject();
-    void clearMediaStore();
+    await clearMediaStore();
   };
 
   const handleNew = () => {
     setMenuOpen(false);
     const project = useEditorStore.getState().project;
+    const blank = createEmptyProject(project.frameAspect);
+    const firstKey = project.layoutKeys[0];
     const dirty =
       project.media.length > 0 ||
       project.layoutKeys.length > 1 ||
       project.layoutKeys.some((k) => k.cells.length > 0) ||
+      Object.keys(project.cells).length > 0 ||
+      Object.keys(project.mediaKeys).length > 0 ||
+      project.duration !== blank.duration ||
+      project.presetId !== 'auto' ||
+      project.layoutManual ||
+      !!project.activeCustomPresetId ||
+      Math.abs(project.frameAspect - DEFAULT_FRAME_ASPECT) > 1e-6 ||
+      !!firstKey?.background && firstKey.background !== blank.layoutKeys[0].background ||
+      (!!firstKey && Math.abs(firstKey.canvasAspect - blank.frameAspect) > 1e-6) ||
       !!project.name;
     if (dirty) {
       setConfirmNewOpen(true);
       return;
     }
-    startNewProject();
+    void startNewProject();
   };
 
   const winAction = async (action: 'minimize' | 'toggle' | 'close') => {
@@ -312,11 +326,30 @@ export function TopBar() {
         />
         {saveStatus !== 'idle' && (
           <span
-            className={`save-status${saveStatus === 'saving' ? ' is-saving' : ''}`}
-            title={saveStatus === 'saving' ? t('status.saving') : t('status.saved')}
+            className={`save-status${saveStatus === 'saving' ? ' is-saving' : saveStatus === 'error' ? ' is-error' : ''}`}
+            title={
+              saveStatus === 'saving'
+                ? t('status.saving')
+                : saveStatus === 'error'
+                  ? t('status.error')
+                  : t('status.saved')
+            }
+            role={saveStatus === 'error' ? 'alert' : undefined}
           >
-            {saveStatus === 'saving' ? <LoaderCircle size={12} /> : <Check size={12} />}
-            <span>{saveStatus === 'saving' ? t('status.saving') : t('status.saved')}</span>
+            {saveStatus === 'saving' ? (
+              <LoaderCircle size={12} />
+            ) : saveStatus === 'error' ? (
+              <CircleAlert size={12} />
+            ) : (
+              <Check size={12} />
+            )}
+            <span>
+              {saveStatus === 'saving'
+                ? t('status.saving')
+                : saveStatus === 'error'
+                  ? t('status.error')
+                  : t('status.saved')}
+            </span>
           </span>
         )}
       </div>
@@ -454,7 +487,7 @@ export function TopBar() {
               >
                 {t('action.cancel')}
               </button>
-              <button type="button" className="btn-primary" onClick={startNewProject}>
+              <button type="button" className="btn-primary" onClick={() => void startNewProject()}>
                 {t('newProject.action')}
               </button>
             </div>

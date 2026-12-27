@@ -97,6 +97,12 @@ function useShortcuts() {
       ) {
         return;
       }
+      // Любое открытое модальное окно (подтверждение, оценка, редактор формы,
+      // сохранение пресета и т.п.) блокирует глобальные горячие клавиши,
+      // чтобы Delete/Ctrl+Z не меняли проект «за» диалогом.
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]')) {
+        return;
+      }
 
       const combo = eventToCombo(e);
       if (!combo) return;
@@ -175,7 +181,7 @@ function AutosaveBridge() {
     setStatus('saving');
     const timer = window.setTimeout(() => {
       void saveProject(project).then((ok) => {
-        if (!cancelled) setStatus(ok ? 'saved' : 'idle');
+        if (!cancelled) setStatus(ok ? 'saved' : 'error');
       });
     }, 450);
     return () => {
@@ -186,7 +192,9 @@ function AutosaveBridge() {
 
   useEffect(() => {
     const flush = () => {
-      void saveProject(useEditorStore.getState().project);
+      void saveProject(useEditorStore.getState().project).then((ok) => {
+        if (!ok) setStatus('error');
+      });
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flush();
@@ -291,9 +299,13 @@ function placeDroppedFiles(files: File[], clientX: number, clientY: number) {
   if (files.length === 0) return;
   useEditorStore.getState().setPlaying(false);
   const { cellId, point } = resolveDropTarget(clientX, clientY);
-  void importAndPlaceFiles(files, cellId, point, { appendIfFull: true }).then(() => {
-    if (cellId) useEditorStore.getState().selectCell(cellId);
-  });
+  void importAndPlaceFiles(files, cellId, point, { appendIfFull: true })
+    .then(() => {
+      if (cellId) useEditorStore.getState().selectCell(cellId);
+    })
+    .catch(() => {
+      /* ошибка импорта уже обработана */
+    });
 }
 
 /** Native window position → client (CSS px) coordinates. Linux/GTK already reports logical pixels. */

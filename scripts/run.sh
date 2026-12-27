@@ -35,10 +35,19 @@ fi
 # KDE показывает вместо логотипа стандартную «W»-заглушку. Устанавливаем
 # пользовательский .desktop и иконки приложения (только при изменении).
 install_desktop_entry() {
+  if [ -z "${XDG_DATA_HOME:-}" ] && [ -z "${HOME:-}" ]; then
+    return 0
+  fi
   local data="${XDG_DATA_HOME:-$HOME/.local/share}"
   local app_id="ru.kollagen.app"
   local bin_abs
   bin_abs="$(readlink -f "$BIN" 2>/dev/null || echo "$PWD/$BIN")"
+  local bin_esc="$bin_abs"
+  bin_esc="${bin_esc//\\/\\\\}"
+  bin_esc="${bin_esc//\"/\\\"}"
+  bin_esc="${bin_esc//\$/\\\$}"
+  bin_esc="${bin_esc//\`/\\\`}"
+  bin_esc="${bin_esc//%/%%}"
   local icon_src="$PWD/src-tauri/icons"
   local changed=0
 
@@ -72,7 +81,7 @@ Name=Коллаген
 Name[en]=Collagen
 Comment=Студия живого коллажа
 Comment[en]=Live collage studio
-Exec="$bin_abs" %U
+Exec="$bin_esc" %U
 Icon=$app_id
 Terminal=false
 Categories=Graphics;Photography;

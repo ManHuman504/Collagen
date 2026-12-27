@@ -33,10 +33,6 @@ function isTauriRuntime(): boolean {
   }
 }
 
-function apiBase(): string {
-  return '';
-}
-
 async function invokeCmd<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke<T>(cmd, args);
@@ -158,8 +154,27 @@ export async function exportLive(
   if (!/\.(jpe?g)$/i.test(jpgPath)) jpgPath = `${jpgPath}.jpg`;
   const movPath = options.variant === 'apple' ? jpgPath.replace(/\.jpe?g$/i, '') + '.mov' : null;
 
-  const jobId = `live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const jobId = (() => {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `live_${crypto.randomUUID()}`;
+      }
+    } catch {
+      /* fallback below */
+    }
+    return `live_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}_${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+  })();
   let finished = false;
+  let backendBegun = false;
+  const cancelBackend = () => {
+    void invokeCmd('video_cancel', { jobId }).catch(() => {
+      /* noop */
+    });
+  };
+  if (signal?.aborted) throw new ExportCancelledError();
+  signal?.addEventListener('abort', cancelBackend, { once: true });
   try {
     report({ phase: 'rendering', ratio: 0.02, frame: 0, totalFrames });
 
@@ -176,6 +191,8 @@ export async function exportLive(
 
     // 2. Motion clip frames → Rust/FFmpeg.
     await invokeCmd('video_begin', { jobId, width: dims.width, height: dims.height });
+    backendBegun = true;
+    if (signal?.aborted) throw new ExportCancelledError();
     const canvas = document.createElement('canvas');
     canvas.width = dims.width;
     canvas.height = dims.height;
@@ -200,6 +217,7 @@ export async function exportLive(
     }
 
     report({ phase: 'encoding', ratio: 0.9, frame: totalFrames, totalFrames });
+    if (signal?.aborted) throw new ExportCancelledError();
     const encodedB64 = await invokeCmd<string>('video_finish_base64', {
       jobId,
       format: options.variant === 'apple' ? 'mov' : 'mp4',
@@ -207,32 +225,42 @@ export async function exportLive(
       quality,
       identifier: options.variant === 'apple' ? identifier : null,
     });
+    if (signal?.aborted) throw new ExportCancelledError();
     finished = true;
     const clipBytes = base64ToBytes(encodedB64);
 
     report({ phase: 'saving', ratio: 0.96 });
+    if (signal?.aborted) throw new ExportCancelledError();
     if (options.variant === 'android') {
       const motionJpeg = buildMotionPhotoJpeg(stillBytes, clipBytes);
       await invokeCmd('save_binary_file', { path: jpgPath, base64Data: bytesToBase64(motionJpeg) });
     } else {
       const stillWithXmp = injectXmpSegment(stillBytes, appleStillXmp(identifier));
       await invokeCmd('save_binary_file', { path: jpgPath, base64Data: bytesToBase64(stillWithXmp) });
-      if (movPath) {
+      if (movPath && !signal?.aborted) {
         await invokeCmd('save_binary_file', { path: movPath, base64Data: encodedB64 });
       }
     }
 
+    if (signal?.aborted) throw new ExportCancelledError();
     report({ phase: 'done', ratio: 1, frame: totalFrames, totalFrames });
     return { fileName: jpgPath.split(/[\\/]/).pop() || `${base}.jpg`, path: jpgPath };
   } catch (err) {
-    if (!finished) {
+    if (!finished && backendBegun) {
       try {
+        if (signal?.aborted) cancelBackend();
         await invokeCmd('video_cancel', { jobId });
       } catch {
         /* ignore */
       }
     }
+    if (signal?.aborted) {
+      report({ phase: 'cancelled', ratio: 0 });
+      throw new ExportCancelledError();
+    }
     if (err instanceof ExportCancelledError) report({ phase: 'cancelled', ratio: 0 });
     throw err;
+  } finally {
+    signal?.removeEventListener('abort', cancelBackend);
   }
 }

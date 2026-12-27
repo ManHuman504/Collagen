@@ -4,6 +4,7 @@
 // Переменные окружения: ANALYTICS_PORT (8788), ANALYTICS_HOST (127.0.0.1), ANALYTICS_DATA_DIR (analytics/data).
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -47,34 +48,65 @@ class HttpError extends Error {
   }
 }
 
-function baseHeaders(extra = {}) {
+function baseHeaders(extra = {}, cors = false) {
   return {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    ...(cors
+      ? {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type',
+        }
+      : {}),
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     ...extra,
   };
 }
 
-function sendJson(res, status, payload, extra = {}) {
+function sendJson(res, status, payload, extra = {}, cors = false) {
   const body = JSON.stringify(payload);
   res.writeHead(
     status,
-    baseHeaders({
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': Buffer.byteLength(body),
-      'Cache-Control': 'no-store',
-      ...extra,
-    }),
+    baseHeaders(
+      {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+        ...extra,
+      },
+      cors,
+    ),
   );
   res.end(body);
 }
 
-function sendEmpty(res, status, extra = {}) {
-  res.writeHead(status, baseHeaders(extra));
+function sendEmpty(res, status, extra = {}, cors = false) {
+  res.writeHead(status, baseHeaders(extra, cors));
   res.end();
+}
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+/** Необязательная Basic Auth для панели и /api/* (если задан ANALYTICS_ADMIN_PASSWORD). */
+function isAdminAuthorized(req, ctx) {
+  if (!ctx.adminPassword) return true;
+  const header = req.headers.authorization;
+  if (typeof header !== 'string' || !header.startsWith('Basic ')) return false;
+  let decoded;
+  try {
+    decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+  } catch {
+    return false;
+  }
+  const idx = decoded.indexOf(':');
+  if (idx < 0) return false;
+  const user = decoded.slice(0, idx);
+  const pass = decoded.slice(idx + 1);
+  return safeEqual(user, ctx.adminUser) && safeEqual(pass, ctx.adminPassword);
 }
 
 /** Читает тело запроса с жёстким лимитом; при превышении — 413. */
@@ -156,11 +188,13 @@ export async function createAnalyticsServer({
   now = () => Date.now(),
   logger = console,
   publicDir = PUBLIC_DIR,
+  adminUser = process.env.ANALYTICS_ADMIN_USER || 'admin',
+  adminPassword = process.env.ANALYTICS_ADMIN_PASSWORD || '',
 } = {}) {
   const store = new AnalyticsStore({ dataDir, now, logger });
   await store.init();
 
-  const ctx = { store, now, logger: logger || {}, publicDir };
+  const ctx = { store, now, logger: logger || {}, publicDir, adminUser, adminPassword };
 
   const pruneTimer = setInterval(() => {
     store.prune(now()).catch((err) => ctx.logger.error?.(`[analytics] prune failed: ${err.message}`));
@@ -213,10 +247,11 @@ async function handleRequest(req, res, ctx) {
     ctx.logger.info?.(`[analytics] ${method} ${pathname} → ${res.statusCode} ${Math.round(performance.now() - started)} ms`);
   });
 
+  const isV1 = pathname.startsWith('/v1/');
   try {
-    // CORS preflight (и вообще любой OPTIONS).
+    // CORS preflight: только для публичного приёма /v1/*.
     if (method === 'OPTIONS') {
-      sendEmpty(res, 204, { 'Access-Control-Max-Age': '86400' });
+      sendEmpty(res, 204, isV1 ? { 'Access-Control-Max-Age': '86400' } : {}, isV1);
       return;
     }
 
@@ -226,11 +261,21 @@ async function handleRequest(req, res, ctx) {
       return;
     }
 
+    if (isV1 && pathname !== '/v1/events' && pathname !== '/v1/ratings') {
+      throw new HttpError(404, 'not found');
+    }
+
+    if (!isV1 && !isAdminAuthorized(req, ctx)) {
+      throw new HttpError(401, 'authentication required', {
+        'WWW-Authenticate': 'Basic realm="Collagen Command Center"',
+      });
+    }
+
     if (pathname === '/v1/events') {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed', { Allow: 'POST, OPTIONS' });
       const payload = await readJson(req);
       const result = await ctx.store.ingestBatch(payload, ctx.now());
-      sendJson(res, 200, { ok: true, accepted: result.accepted, duplicates: result.duplicates });
+      sendJson(res, 200, { ok: true, accepted: result.accepted, duplicates: result.duplicates }, {}, true);
       return;
     }
 
@@ -238,7 +283,7 @@ async function handleRequest(req, res, ctx) {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed', { Allow: 'POST, OPTIONS' });
       const payload = await readJson(req);
       await ctx.store.ingestRating(payload, ctx.now());
-      sendEmpty(res, 204);
+      sendEmpty(res, 204, {}, true);
       return;
     }
 
@@ -271,11 +316,11 @@ async function handleRequest(req, res, ctx) {
   } catch (err) {
     if (!res.headersSent) {
       if (err instanceof ValidationError) {
-        sendJson(res, 400, { ok: false, error: err.message });
+        sendJson(res, 400, { ok: false, error: err.message }, {}, isV1);
       } else if (err instanceof HttpError) {
         const headers = { ...err.headers };
         if (err.status === 413) headers.Connection = 'close';
-        sendJson(res, err.status, { ok: false, error: err.message }, headers);
+        sendJson(res, err.status, { ok: false, error: err.message }, headers, isV1);
       } else {
         ctx.logger.error?.(`[analytics] error: ${err?.message || err}`);
         sendJson(res, 500, { ok: false, error: 'internal error' });

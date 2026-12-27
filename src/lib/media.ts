@@ -57,6 +57,16 @@ async function convertHeicToJpeg(blob: Blob): Promise<Blob> {
 function probeImage(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      fn();
+    };
+    const timer = setTimeout(() => finish(() => reject(new Error('image load timeout'))), 12000);
     img.onload = () => {
       const dims = {
         width: img.naturalWidth || 1,
@@ -65,14 +75,14 @@ function probeImage(url: string): Promise<{ width: number; height: number }> {
       if (typeof img.decode === 'function') {
         // decode() ловит обрезанные/битые файлы, у которых onload всё же сработал.
         img.decode().then(
-          () => resolve(dims),
-          () => reject(new Error('image decode failed')),
+          () => finish(() => resolve(dims)),
+          () => finish(() => reject(new Error('image decode failed'))),
         );
       } else {
-        resolve(dims);
+        finish(() => resolve(dims));
       }
     };
-    img.onerror = () => reject(new Error('image load failed'));
+    img.onerror = () => finish(() => reject(new Error('image load failed')));
     img.src = url;
   });
 }
@@ -365,9 +375,13 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
     // Image entry: maybe the chosen still of an iOS live pair.
     const paired = pairVideo.get(entry.index);
     if (paired) {
+      let stillUrl: string | null = null;
+      let motionUrl: string | null = null;
       try {
         const still = await prepareStill(entry.file, entry.file.name);
+        stillUrl = still.url;
         const motion = await prepareVideoSmart(paired.file, 'motion.mp4');
+        motionUrl = motion.url;
         items.push({
           asset: {
             id: uid('media'),
@@ -382,7 +396,11 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
           stillBlob: still.stillBlob,
           motionBlob: motion.blob,
         });
+        stillUrl = null;
+        motionUrl = null;
       } catch {
+        if (stillUrl) URL.revokeObjectURL(stillUrl);
+        if (motionUrl) URL.revokeObjectURL(motionUrl);
         // Pair failed — try to keep the still at least.
         if (consumed.has(paired.index)) failed.push(paired.file.name);
         if (!(await tryStillOnly(entry.file, items))) failed.push(entry.file.name);
@@ -402,12 +420,16 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
           const buf = await entry.file.arrayBuffer();
           const extracted = extractMotionPhoto(new Uint8Array(buf));
           if (extracted) {
+            let stillUrl: string | null = null;
+            let motionUrl: string | null = null;
             try {
               const stillType = isJpeg(extracted.still) ? 'image/jpeg' : entry.file.type || 'image/heic';
               const rawStill = new Blob([extracted.still.slice()], { type: stillType });
               const still = await prepareStill(rawStill, entry.file.name);
+              stillUrl = still.url;
               const rawMotion = new Blob([extracted.motion.slice()], { type: 'video/mp4' });
               const motion = await prepareVideoSmart(rawMotion, 'motion.mp4');
+              motionUrl = motion.url;
               items.push({
                 asset: {
                   id: uid('media'),
@@ -422,8 +444,12 @@ export async function prepareMediaFiles(files: File[]): Promise<PrepareMediaResu
                 stillBlob: still.stillBlob,
                 motionBlob: motion.blob,
               });
+              stillUrl = null;
+              motionUrl = null;
               motionHandled = true;
             } catch {
+              if (stillUrl) URL.revokeObjectURL(stillUrl);
+              if (motionUrl) URL.revokeObjectURL(motionUrl);
               // Motion clip could not be decoded — fall back to a regular still.
               motionHandled = false;
             }

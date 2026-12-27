@@ -1262,10 +1262,11 @@ export async function renderScene(
   const realtimePlaybackToken = realtimeLive ? ++playbackTokenSeq : 0;
   const realtimeSeconds =
     (typeof performance !== 'undefined' ? performance.now() : Date.now()) / 1000;
-  // В экспорте GIF синхронизирован со временем сцены, в превью — с реальными часами.
+  // В экспорте и при воспроизведении Motion GIF синхронизирован со временем сцены,
+  // в статичном превью — с реальными часами (анимация в реальном времени).
   const gifTimeMs = isFiniteNumber(opts.gifTimeMs)
     ? opts.gifTimeMs
-    : mode === 'export'
+    : mode === 'export' || mode === 'playing'
       ? sceneTime * 1000
       : typeof performance !== 'undefined'
         ? performance.now()

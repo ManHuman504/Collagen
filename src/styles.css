@@ -595,6 +595,14 @@ input[type='range']:focus-visible {
   animation: spin 1s linear infinite;
 }
 
+.save-status.is-error {
+  color: #e5484d;
+}
+
+.save-status.is-error svg {
+  color: #e5484d;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);

@@ -18,6 +18,7 @@ const QUEUE_KEY = 'collagen-analytics-queue';
 const MAX_QUEUE = 300;
 const BATCH_SIZE = 50;
 const HEARTBEAT_MS = 120_000;
+const FETCH_TIMEOUT_MS = 12_000;
 
 let initialized = false;
 let started = false;
@@ -71,6 +72,14 @@ function clearQueue(): void {
 
 function apiUrl(path: string): string {
   return `${ANALYTICS_ENDPOINT}${path}`;
+}
+
+/** fetch с таймаутом: сетевое зависание не должно копить очереди аналитики. */
+function fetchWithTimeout(input: string, init: RequestInit): Promise<Response> {
+  if (typeof AbortController === 'undefined') return fetch(input, init);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  return fetch(input, { ...init, signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 export function isAnalyticsConfigured(): boolean {
@@ -240,14 +249,27 @@ export async function flushAnalytics(): Promise<void> {
   if (typeof fetch === 'undefined') return;
   flushing = true;
   const batch = queue.slice(0, BATCH_SIZE);
+  const body = payloadOf(batch);
   try {
-    const res = await fetch(apiUrl('/v1/events'), {
+    const res = await fetchWithTimeout(apiUrl('/v1/events'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: payloadOf(batch),
-      keepalive: true,
+      body,
+      // keepalive ограничен ~64 КБ на браузер; большие батчи шлём обычным fetch.
+      keepalive: body.length < 60_000,
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      // 4xx (кроме 429) — постоянная ошибка (валидация, часы, формат):
+      // сбрасываем батч, чтобы он не блокировал остальную очередь.
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        const sent = new Set(batch.map((e) => e.id));
+        queue = queue.filter((e) => !sent.has(e.id));
+        saveQueue();
+        if (queue.length > 0) scheduleFlush(1200);
+        return;
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
     const sent = new Set(batch.map((e) => e.id));
     queue = queue.filter((e) => !sent.has(e.id));
     saveQueue();
@@ -268,7 +290,9 @@ function flushWithBeacon(): void {
       return;
     }
     const batch = queue.slice(0, BATCH_SIZE);
-    const blob = new Blob([payloadOf(batch)], { type: 'application/json' });
+    // text/plain — CORS-safelisted тип, поэтому sendBeacon не требует preflight;
+    // сервер всё равно разбирает тело как JSON.
+    const blob = new Blob([payloadOf(batch)], { type: 'text/plain;charset=UTF-8' });
     const ok = navigator.sendBeacon(apiUrl('/v1/events'), blob);
     if (ok) {
       const sent = new Set(batch.map((e) => e.id));
@@ -402,12 +426,15 @@ export async function sendRating(input: {
   review?: string;
 }): Promise<{ ok: boolean; error?: 'not_configured' | 'network' | 'rejected' }> {
   if (!isAnalyticsConfigured()) return { ok: false, error: 'not_configured' };
+  const st = useAnalyticsStore.getState();
+  // Без явного согласия на аналитику не отправляем ничего, включая оценки.
+  if (st.consent !== 'granted') return { ok: false, error: 'rejected' };
+  if (!Number.isFinite(input.rating)) return { ok: false, error: 'rejected' };
   const rating = Math.max(1, Math.min(5, Math.round(input.rating)));
   const review = (input.review ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim();
   const info = await fetchSystemInfo();
-  const st = useAnalyticsStore.getState();
   try {
-    const res = await fetch(apiUrl('/v1/ratings'), {
+    const res = await fetchWithTimeout(apiUrl('/v1/ratings'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

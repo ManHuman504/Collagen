@@ -36,6 +36,8 @@ export interface MediaAsset {
    * In Motion (scene time > 0) the renderer draws the motion clip instead of the still.
    */
   live?: LiveInfo;
+  /** Служебный флаг: JPEG уже проверялся на встроенный Motion Photo при загрузке. */
+  motionChecked?: boolean;
 }
 
 export type FillMode = 'cover' | 'contain' | 'stretch';

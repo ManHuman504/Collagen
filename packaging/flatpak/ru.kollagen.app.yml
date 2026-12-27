@@ -1,0 +1,66 @@
+# Flatpak manifest for «Коллаген» (Collagen).
+# Local build: see packaging/flatpak/README.md. Runtime: org.gnome.Platform//50
+# (includes FFmpeg with libx264/libvpx/gif used for video and Live Photo export).
+#
+# For a Flathub submission, replace the `type: dir` source below with a git source
+# pointing at the public repository and the release tag/commit, and keep the
+# generated node-sources.json / cargo-sources.json / cargo-config.toml files.
+app-id: ru.kollagen.app
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: collagen
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-download
+  - --filesystem=xdg-pictures:ro
+  - --filesystem=xdg-videos:ro
+
+modules:
+  - name: collagen
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+      env:
+        - CARGO_NET_OFFLINE=true
+        - npm_config_cache=/run/build/collagen/flatpak-node/npm-cache
+        - npm_config_offline=true
+    build-commands:
+      - npm ci --offline --cache flatpak-node/npm-cache
+      - npm run build
+      - cargo build --release --offline --manifest-path src-tauri/Cargo.toml --features custom-protocol
+      - install -Dm755 src-tauri/target/release/collagen /app/bin/collagen
+      - install -Dm644 packaging/ru.kollagen.app.desktop /app/share/applications/ru.kollagen.app.desktop
+      - install -Dm644 packaging/ru.kollagen.app.metainfo.xml /app/share/metainfo/ru.kollagen.app.metainfo.xml
+      - install -Dm644 LICENSE /app/share/licenses/ru.kollagen.app/LICENSE
+      - install -Dm644 src-tauri/icons/32x32.png /app/share/icons/hicolor/32x32/apps/ru.kollagen.app.png
+      - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/ru.kollagen.app.png
+      - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/ru.kollagen.app.png
+      - install -Dm644 src-tauri/icons/icon.png /app/share/icons/hicolor/512x512/apps/ru.kollagen.app.png
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - .flatpak-builder
+          - node_modules
+          - dist
+          - src-tauri/target
+          - src-tauri/gen
+          - packaging/flatpak
+          - build-dir
+          - repo
+      - type: file
+        path: cargo-config.toml
+        dest: .cargo
+        dest-filename: config.toml
+      - node-sources.json
+      - cargo-sources.json

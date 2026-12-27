@@ -63,6 +63,8 @@ export class ValidationError extends Error {
 // ---------------------------------------------------------------------------
 
 const ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+// Служебные ключи объектов: не допускаем их в идентификаторах, чтобы не было prototype pollution.
+const RESERVED_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const SLUG_RE = /^[a-z0-9_-]{1,32}$/;
 const VERSION_RE = /^[A-Za-z0-9._+-]{1,32}$/;
 const TZ_RE = /^[A-Za-z0-9_+./-]{1,64}$/;
@@ -201,7 +203,7 @@ export function sanitizeProps(name, rawProps, where = 'props') {
 }
 
 export function validateInstallationId(value, field = 'installationId') {
-  if (typeof value !== 'string' || !ID_RE.test(value)) {
+  if (typeof value !== 'string' || !ID_RE.test(value) || RESERVED_KEYS.has(value)) {
     throw new ValidationError(`${field} must be a non-empty string of 1..${LIMITS.maxIdLength} chars [A-Za-z0-9._:-]`);
   }
   return value;
@@ -232,7 +234,7 @@ function validateEvent(raw, index, now) {
   const ts = validateTs(raw.ts, now, `${where}.ts`);
   let sessionId = null;
   if (raw.sessionId !== undefined && raw.sessionId !== null && raw.sessionId !== '') {
-    if (typeof raw.sessionId !== 'string' || !ID_RE.test(raw.sessionId)) {
+    if (typeof raw.sessionId !== 'string' || !ID_RE.test(raw.sessionId) || RESERVED_KEYS.has(raw.sessionId)) {
       throw new ValidationError(`${where}.sessionId must be a string of 1..${LIMITS.maxIdLength} chars [A-Za-z0-9._:-]`);
     }
     sessionId = raw.sessionId;
@@ -597,7 +599,7 @@ let tmpSeq = 0;
 async function writeFileAtomic(filePath, data) {
   const tmp = `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
   try {
-    await fs.writeFile(tmp, data, 'utf8');
+    await fs.writeFile(tmp, data, { encoding: 'utf8', mode: 0o600 });
     await fs.rename(tmp, filePath);
   } catch (err) {
     try {
@@ -680,7 +682,7 @@ function normalizeRatingRecord(raw) {
   if (!isPlainObject(raw)) return null;
   if (!Number.isInteger(raw.rating) || raw.rating < 1 || raw.rating > 5) return null;
   if (typeof raw.ts !== 'number' || !Number.isFinite(raw.ts)) return null;
-  if (typeof raw.installationId !== 'string' || !raw.installationId) return null;
+  if (typeof raw.installationId !== 'string' || !raw.installationId || !ID_RE.test(raw.installationId) || RESERVED_KEYS.has(raw.installationId)) return null;
   const text = (v, max) => (typeof v === 'string' && v ? v.slice(0, max) : null);
   return {
     ts: raw.ts,
@@ -723,9 +725,9 @@ export class AnalyticsStore {
     this.logger = logger;
 
     /** @type {Record<string, any>} */
-    this.installs = {};
+    this.installs = Object.create(null);
     /** @type {Record<string, any>} */
-    this.aggregates = {};
+    this.aggregates = Object.create(null);
     this.meta = { rawStart: 0, lastPruneAt: 0 };
 
     this.sessionState = new Map();
@@ -736,14 +738,24 @@ export class AnalyticsStore {
 
   // --- инициализация --------------------------------------------------------
 
+  async _ensureDataDir() {
+    await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    try {
+      await fs.chmod(this.dataDir, 0o700);
+    } catch {
+      /* не критично, если каталогом управляет systemd/контейнер */
+    }
+  }
+
   async init() {
     if (this._initialized) return;
     const now = this.now();
-    await fs.mkdir(this.dataDir, { recursive: true });
+    await this._ensureDataDir();
 
     const installsRaw = await loadJsonObject(this.installsPath, this.logger);
     if (installsRaw) {
       for (const [id, raw] of Object.entries(installsRaw)) {
+        if (!ID_RE.test(id) || RESERVED_KEYS.has(id)) continue;
         const inst = normalizeInstall(raw);
         if (inst) this.installs[id] = inst;
       }
@@ -788,7 +800,7 @@ export class AnalyticsStore {
   }
 
   async _persistAll() {
-    await fs.mkdir(this.dataDir, { recursive: true });
+    await this._ensureDataDir();
     await writeFileAtomic(this.installsPath, JSON.stringify(this.installs));
     await writeFileAtomic(this.aggregatesPath, JSON.stringify(this.aggregates));
     await writeFileAtomic(this.metaPath, JSON.stringify(this.meta));
@@ -807,8 +819,8 @@ export class AnalyticsStore {
 
   async _ingestBatchLocked(installationId, events) {
     const snapshot = {
-      installs: structuredClone(this.installs),
-      aggregates: structuredClone(this.aggregates),
+      installs: Object.assign(Object.create(null), structuredClone(this.installs)),
+      aggregates: Object.assign(Object.create(null), structuredClone(this.aggregates)),
       meta: structuredClone(this.meta),
       sessionState: new Map([...this.sessionState].map(([k, v]) => [k, { ...v }])),
       fingerprints: new Map(this.fingerprints),
@@ -837,8 +849,8 @@ export class AnalyticsStore {
         );
       }
       if (accepted > 0) {
-        await fs.mkdir(this.dataDir, { recursive: true });
-        await fs.appendFile(this.eventsPath, lines.join('\n') + '\n', 'utf8');
+        await this._ensureDataDir();
+        await fs.appendFile(this.eventsPath, lines.join('\n') + '\n', { encoding: 'utf8', mode: 0o600 });
         await this._persistAll();
       }
       return { accepted, duplicates };
@@ -922,8 +934,8 @@ export class AnalyticsStore {
   async ingestRating(payload, now = this.now()) {
     const record = validateRating(payload, now);
     return this._enqueue(async () => {
-      await fs.mkdir(this.dataDir, { recursive: true });
-      await fs.appendFile(this.ratingsPath, JSON.stringify(record) + '\n', 'utf8');
+      await this._ensureDataDir();
+      await fs.appendFile(this.ratingsPath, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
       return record;
     });
   }
@@ -939,7 +951,7 @@ export class AnalyticsStore {
   }
 
   async _pruneLocked(now) {
-    await fs.mkdir(this.dataDir, { recursive: true });
+    await this._ensureDataDir();
     const eventsCutoff = now - RAW_RETENTION_DAYS * DAY_MS;
     const registryCutoff = now - INSTALLS_RETENTION_DAYS * DAY_MS;
     const aggregatesCutoffDay = utcDayKey(now - AGGREGATES_RETENTION_DAYS * DAY_MS);

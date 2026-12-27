@@ -229,6 +229,11 @@ export function CanvasStage() {
   const [viewport, setViewport] = useState({ w: 960, h: 620 });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  useEffect(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setCtxMenu(null);
+  }, [project.id]);
   const [guides, setGuides] = useState<{ v: number[]; h: number[] }>({ v: [], h: [] });
   const [dragOver, setDragOver] = useState(false);
   const [videoNudge, setVideoNudge] = useState(0);
@@ -399,6 +404,7 @@ export function CanvasStage() {
     session: number,
     playingFrame: boolean,
     liveRealtime = false,
+    gifTimeMs?: number,
   ): (() => Promise<void>) => {
     return async () => {
       const off = offscreenRef.current ?? (offscreenRef.current = document.createElement('canvas'));
@@ -410,6 +416,7 @@ export function CanvasStage() {
         preview: true,
         playing: playingFrame,
         liveRealtime,
+        ...(gifTimeMs !== undefined ? { gifTimeMs } : {}),
       });
       if (session !== renderSeq.current) return;
       const canvas = canvasRef.current;
@@ -458,12 +465,13 @@ export function CanvasStage() {
     }
     const bw = Math.max(1, Math.round(displayW * scale));
     const bh = Math.max(1, Math.round(displayH * scale));
-    latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still');
+    const staticGifTime = mode === 'motion' ? scene.time * 1000 : undefined;
+    latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still', staticGifTime);
     pumpRender();
     // Imperative re-render hook for animated GIF/Live Photo: advances frames at ~30 fps
     // without triggering React re-renders of the whole stage.
     previewRenderRef.current = () => {
-      latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still');
+      latestJobRef.current = makeFrameJob(project, scene, bw, bh, session, false, mode === 'still', staticGifTime);
       pumpRender();
     };
     return () => {
@@ -504,7 +512,7 @@ export function CanvasStage() {
       const st = useEditorStore.getState();
       if (st.mode !== 'motion' || !st.playing) return;
       const sc = evaluateScene(st.project, st.playhead);
-      latestJobRef.current = makeFrameJob(st.project, sc, bw, bh, session, true, false);
+      latestJobRef.current = makeFrameJob(st.project, sc, bw, bh, session, true, false, sc.time * 1000);
       pumpRender();
       raf = requestAnimationFrame(tick);
     };
@@ -526,7 +534,7 @@ export function CanvasStage() {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       const st = useEditorStore.getState();
-      if (!st.cropCellId) return;
+      if (!st.cropCellId || !isCropCellVisible()) return;
       e.preventDefault();
       const tNow = st.mode === 'motion' ? st.playhead : 0;
       const cur = evaluateCrop(st.project, st.cropCellId, tNow);
@@ -979,11 +987,23 @@ export function CanvasStage() {
   const onPickFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (files.length === 0) return;
     const target = pendingCellRef.current;
     pendingCellRef.current = null;
-    void importAndPlaceFiles(files, target, null);
+    if (files.length === 0) return;
+    void importAndPlaceFiles(files, target, null).catch(() => {
+      /* ошибка уже показана/перехвачена importFlow */
+    });
   };
+
+  useEffect(() => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    const onCancel = () => {
+      pendingCellRef.current = null;
+    };
+    input.addEventListener('cancel', onCancel);
+    return () => input.removeEventListener('cancel', onCancel);
+  }, []);
 
   const openPickerForCell = (cellId: string) => {
     pendingCellRef.current = cellId;
@@ -994,7 +1014,15 @@ export function CanvasStage() {
   const changeZoom = (next: number) => {
     const z = Math.round(clamp(next, 0.5, 2.5) * 100) / 100;
     setZoom(z);
-    if (z === 1) setPan({ x: 0, y: 0 });
+    if (z <= 1) setPan({ x: 0, y: 0 });
+  };
+
+  /** В кадрировании только видимая в текущем кадре ячейка перехватывает Ctrl+колесо. */
+  const isCropCellVisible = () => {
+    const st = useEditorStore.getState();
+    if (!st.cropCellId) return false;
+    const tNow = st.mode === 'motion' ? st.playhead : 0;
+    return evaluateScene(st.project, tNow).cells.some((c) => c.cellId === st.cropCellId);
   };
 
   // Ctrl + колесо мыши — зум холста (как в графических редакторах).
@@ -1003,16 +1031,19 @@ export function CanvasStage() {
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
+      // В режиме кадрирования Ctrl+колесо над видимой ячейкой зумит саму ячейку.
+      if (isCropCellVisible()) return;
       e.preventDefault();
-      // В режиме кадрирования Ctrl+колесо над ячейкой зумит саму ячейку (см. crop wheel zoom).
-      if (useEditorStore.getState().cropCellId) return;
       const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      changeZoom(zoom * factor);
+      setZoom((prev) => {
+        const next = Math.round(clamp(prev * factor, 0.5, 2.5) * 100) / 100;
+        if (next <= 1) setPan({ x: 0, y: 0 });
+        return next;
+      });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoom]);
+  }, []);
 
   const selectedSet = useMemo(() => new Set(selectedCellIds), [selectedCellIds]);
   const cropActive = !!cropCellId && cellsDisplay.some((c) => c.cell.cellId === cropCellId);
@@ -1055,7 +1086,7 @@ export function CanvasStage() {
       onDragEnter={onDragEnter}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
-      onDrop={(e) => void onDrop(e)}
+      onDrop={(e) => void onDrop(e).catch(() => { /* ошибка импорта уже обработана */ })}
     >
       <input
         ref={fileInputRef}
@@ -1072,7 +1103,7 @@ export function CanvasStage() {
         style={{
           width: displayW,
           height: displayH,
-          transform: pan.x || pan.y ? `translate(${pan.x}px, ${pan.y}px)` : undefined,
+          transform: zoom > 1 && (pan.x || pan.y) ? `translate(${pan.x}px, ${pan.y}px)` : undefined,
           backgroundColor: scene.background,
         }}
       >
@@ -1179,7 +1210,7 @@ export function CanvasStage() {
                     type="button"
                     tabIndex={-1}
                     aria-label={t('inspector.rotate')}
-                    title={`${t('inspector.rotate')} · Shift — шаг 15°`}
+                    title={`${t('inspector.rotate')} · ${t('inspector.rotateStep')}`}
                     className="rotate-handle"
                     onPointerDown={(e) => startRotate(e, cell.cellId)}
                   >

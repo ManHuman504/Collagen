@@ -18,6 +18,104 @@ export interface ReleaseNote {
 export const RELEASES: ReleaseNote[] = [
   {
     version: APP_VERSION,
+    date: '2026-12-27',
+    title: {
+      ru: 'Коллаген 0.3 — первый публичный релиз',
+      en: 'Collagen 0.3 — first public release',
+    },
+    lead: {
+      ru: 'Студия живого коллажа готова к публикации: Live Photo оживает прямо в кадре, экспорт стал быстрее и надёжнее, а интерфейс — приятнее.',
+      en: 'The live-collage studio is ready to ship: Live Photos come alive right on the canvas, exports are faster and more reliable, and the interface feels better.',
+    },
+    sections: [
+      {
+        title: { ru: 'Новое', en: 'New' },
+        items: [
+          {
+            ru: 'Live Photo проигрывается прямо в ячейке в режиме «Кадр» и в «Движении».',
+            en: 'Live Photos play right inside the cell in Frame mode and in Motion mode.',
+          },
+          {
+            ru: 'Очередь рендера: несколько экспортов подряд с прогрессом, отменой и плашкой в окне.',
+            en: 'Render queue: several exports in a row with progress, cancellation and an in-window badge.',
+          },
+          {
+            ru: 'Быстрый экспорт статичных коллажей: один кадр вместо сотен одинаковых.',
+            en: 'Fast static-collage export: one frame instead of hundreds of identical ones.',
+          },
+          {
+            ru: 'Импорт стал заметнее: оверлей загрузки, защита от повторного drop и аккуратная обработка HEIC и Motion Photo.',
+            en: 'Clearer import: progress overlay, duplicate-drop protection and reliable HEIC and Motion Photo handling.',
+          },
+        ],
+      },
+      {
+        title: { ru: 'Улучшено', en: 'Improved' },
+        items: [
+          {
+            ru: 'Качество GIF: число цветов палитры и дизеринг выбираются ползунком качества.',
+            en: 'GIF quality: palette size and dithering now follow the quality slider.',
+          },
+          {
+            ru: 'Масштаб холста Ctrl+колесом (50–250%) и зум кадрирования без «провалов» на тачпадах.',
+            en: 'Ctrl+wheel canvas zoom (50–250%) and smoother crop zoom on trackpads.',
+          },
+          {
+            ru: 'Заполнение ячейки «Заполнить / Вписать / Растянуть» стало ключом в режиме «Движение».',
+            en: 'Cell fill modes (Fill / Fit / Stretch) can now be keyframed in Motion mode.',
+          },
+          {
+            ru: 'Новый логотип и качественные иконки в шапке, панели задач и магазинах приложений.',
+            en: 'A new logo and crisp icons in the header, taskbar and app stores.',
+          },
+          {
+            ru: 'Отмена экспорта теперь останавливает и кодирование видео, а не только рендер кадров.',
+            en: 'Cancelling an export now stops video encoding too, not only frame rendering.',
+          },
+          {
+            ru: 'Уведомления о завершении или ошибке экспорта в фоне; индикатор ошибки автосохранения.',
+            en: 'Background notifications for finished or failed exports; an autosave error indicator.',
+          },
+        ],
+      },
+      {
+        title: { ru: 'Исправлено', en: 'Fixed' },
+        items: [
+          {
+            ru: 'Исправлены пустые кадры GIF и «замерзание» видео в WebKitGTK.',
+            en: 'Fixed blank GIF frames and frozen videos in WebKitGTK.',
+          },
+          {
+            ru: 'Горячие клавиши больше не срабатывают «за» открытыми диалогами; Esc закрывает только верхнее окно.',
+            en: 'Shortcuts no longer fire behind open dialogs; Esc closes only the topmost one.',
+          },
+          {
+            ru: 'Удалённые медиафайлы освобождают место в IndexedDB, а неудачный импорт не оставляет «пустых» ячеек.',
+            en: 'Deleted media now frees IndexedDB storage, and a failed import no longer leaves empty cells.',
+          },
+        ],
+      },
+      {
+        title: { ru: 'Приватность и безопасность', en: 'Privacy & security' },
+        items: [
+          {
+            ru: 'Необязательная анонимная аналитика: по умолчанию выключена, включается только с твоего согласия; отказ полностью отключает и оценки.',
+            en: 'Optional anonymous analytics: off by default, enabled only with your consent; declining also disables ratings.',
+          },
+          {
+            ru: 'Политика конфиденциальности и оценка приложения — в «Настройках» и в окне приветствия.',
+            en: 'Privacy policy and app rating live in Preferences and on the welcome screen.',
+          },
+          {
+            ru: 'Усилена защита приложения: CSP, ограничения размера файлов и безопасные временные папки.',
+            en: 'Hardened app security: CSP, file-size limits and safe private temp directories.',
+          },
+        ],
+      },
+    ],
+  },
+  {
+    version: '0.2.0',
     date: '2026-12-25',
     title: {
       ru: 'Коллаген 0.2 — больше движения и свободы',
@@ -98,8 +196,8 @@ export const RELEASES: ReleaseNote[] = [
             en: 'Optional anonymous analytics: off by default, enabled only with your consent; controls live in the Analytics section.',
           },
           {
-            ru: 'Политика конфиденциальности, кнопка поддержки проекта и оценка приложения — в «Настройках» и в окне приветствия.',
-            en: 'Privacy policy, project support button and app rating — in Preferences and on the welcome screen.',
+            ru: 'Политика конфиденциальности и оценка приложения — в «Настройках» и в окне приветствия.',
+            en: 'Privacy policy and app rating live in Preferences and on the welcome screen.',
           },
         ],
       },

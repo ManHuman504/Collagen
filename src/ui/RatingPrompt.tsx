@@ -29,7 +29,20 @@ export function RatingPrompt() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const blocked = exportOpen || preferencesOpen || releaseNotesOpen || privacyOpen || consent === 'unknown';
+  const blocked = exportOpen || preferencesOpen || releaseNotesOpen || privacyOpen || consent !== 'granted';
+
+  useEffect(() => {
+    if (!visible || consent !== 'granted') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      useAnalyticsStore.getState().snoozeRating(30);
+      trackEvent('rating_dismissed');
+      setVisible(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [visible, consent]);
 
   useEffect(() => {
     if (visible || blocked) return;
@@ -43,7 +56,7 @@ export function RatingPrompt() {
     return () => window.clearTimeout(timer);
   }, [visible, blocked, projectsCreated, exportsDone, sessions, ratingShownAt, ratingSnoozedUntil, ratedAt, consent]);
 
-  if (!visible) return null;
+  if (!visible || consent !== 'granted') return null;
 
   const dismiss = () => {
     useAnalyticsStore.getState().snoozeRating(30);

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ru.kollagen.app</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>Коллаген</name>
+  <name xml:lang="en">Collagen</name>
+  <summary>Live collage studio</summary>
+  <summary xml:lang="ru">Студия живого коллажа</summary>
+
+  <developer id="io.github.manhuman504">
+    <name>feeloowe</name>
+  </developer>
+
+  <description>
+    <p>Collagen is a desktop live-collage studio for Linux. Combine photos, videos, GIFs and Live Photos in one composition, customize cell shapes and rotation, and animate the collage with keyframes.</p>
+    <p>Highlights:</p>
+    <ul>
+      <li>13 built-in layouts plus custom presets, 13 cell shapes and a freehand shape editor;</li>
+      <li>Motion mode with a timeline and keyframes for layout, crop and cell fill mode;</li>
+      <li>iPhone Live Photo and Android Motion Photo import with automatic transcoding;</li>
+      <li>export to PNG, JPEG, PDF, MP4, WebM, GIF and Live Photo, with a render queue and a fast path for static collages;</li>
+      <li>dark and light themes, Russian and English UI, customizable keyboard shortcuts.</li>
+    </ul>
+    <p>Everything works locally: projects and media stay on your device. Optional anonymous analytics is off unless you opt in.</p>
+    <p xml:lang="ru">«Коллаген» — настольная студия живых коллажей для Linux. Собирайте фотографии, видео, GIF и Live Photo в единую композицию, настраивайте формы и поворот ячеек и оживляйте коллаж ключевыми кадрами.</p>
+    <p xml:lang="ru">Основные возможности:</p>
+    <ul>
+      <li xml:lang="ru">13 готовых раскладок и свои пресеты, 13 форм ячеек и рисование формы от руки;</li>
+      <li xml:lang="ru">режим «Движение» с таймлайном, ключами раскладки, кадрирования и заполнения ячеек;</li>
+      <li xml:lang="ru">импорт Live Photo с iPhone и Android Motion Photo с автоматическим транскодированием;</li>
+      <li xml:lang="ru">экспорт PNG, JPEG, PDF, MP4, WebM, GIF и Live Photo, очередь рендера и быстрый экспорт статичных коллажей;</li>
+      <li xml:lang="ru">тёмная и светлая темы, русский и английский интерфейс, настраиваемые горячие клавиши.</li>
+    </ul>
+    <p xml:lang="ru">Приложение работает локально: проекты и медиафайлы хранятся на устройстве. Необязательная анонимная аналитика включается только с согласия пользователя.</p>
+  </description>
+
+  <launchable type="desktop-id">ru.kollagen.app.desktop</launchable>
+  <provides>
+    <binary>collagen</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/ManHuman504</url>
+  <url type="bugtracker">https://github.com/ManHuman504</url>
+
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+  </categories>
+
+  <keywords>
+    <keyword>collage</keyword>
+    <keyword>photo</keyword>
+    <keyword>video</keyword>
+    <keyword>animation</keyword>
+    <keyword>gif</keyword>
+    <keyword>live photo</keyword>
+    <keyword>motion photo</keyword>
+    <keyword>layout</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.3.0" date="2026-12-27">
+      <description>
+        <p>First public release of the Collagen live-collage studio with PNG, JPEG, PDF, MP4, WebM, GIF and Live Photo export.</p>
+        <ul>
+          <li>Live Photos play directly in the cell and in Motion mode;</li>
+          <li>render queue, visible import progress and fast static-collage export;</li>
+          <li>GIF quality control, Ctrl+wheel zoom, keyframed cell fill modes and a new logo.</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>

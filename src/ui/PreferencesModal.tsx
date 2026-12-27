@@ -68,6 +68,8 @@ function PreferencesInner() {
 
   const openReleaseNotes = useContentModals((s) => s.openReleaseNotes);
   const openPrivacy = useContentModals((s) => s.openPrivacy);
+  const releaseNotesOpen = useContentModals((s) => s.releaseNotesOpen);
+  const privacyOpen = useContentModals((s) => s.privacyOpen);
 
   const [recording, setRecording] = useState<ShortcutActionId | null>(null);
   const [conflict, setConflict] = useState<{ actionId: ShortcutActionId; message: string } | null>(null);
@@ -76,11 +78,14 @@ function PreferencesInner() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !recording) setPreferencesOpen(false);
+      if (e.key !== 'Escape' || recording) return;
+      // Если поверх настроек открыты «Что нового» или политика — Esc закрывает только их.
+      if (releaseNotesOpen || privacyOpen) return;
+      setPreferencesOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [setPreferencesOpen, recording]);
+  }, [setPreferencesOpen, recording, releaseNotesOpen, privacyOpen]);
 
   useEffect(() => {
     if (!recording) return;

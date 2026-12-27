@@ -27,7 +27,8 @@ import {
 } from '../domain';
 import { prepareMediaFiles } from '../lib/media';
 import { translateNow } from '../i18n';
-import { saveMediaBlob, saveMotionBlob } from './persistence';
+import { deleteMediaBlob, saveMediaBlob, saveMotionBlob } from './persistence';
+import { clearMediaCache } from '../render/renderScene';
 import { useAnalyticsStore } from './analyticsStore';
 import { trackEvent, trackEventOnce } from '../lib/analytics';
 import type { CustomPreset } from './customPresetsStore';
@@ -278,22 +279,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
     });
   };
 
-  const sanitizeUi = (project: Project) => {
-    const s = get();
-    const selected = s.selectedCellIds.filter((id) => s.project.layoutKeys.some((k) => k.cells.some((c) => c.cellId === id)));
-    const cropCellId =
-      s.cropCellId &&
-      project.layoutKeys.some((k) => k.cells.some((c) => c.cellId === s.cropCellId)) &&
-      project.cells[s.cropCellId]?.mediaId
-        ? s.cropCellId
-        : null;
-    return {
-      selectedCellIds: selected,
-      cropCellId,
-      playhead: s.mode === 'motion' ? clamp(s.playhead, 0, project.duration) : 0,
-    };
-  };
-
   return {
     project: createEmptyProject(DEFAULT_FRAME_ASPECT),
     past: [],
@@ -517,6 +502,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     resetProject: (aspect = DEFAULT_FRAME_ASPECT, silent = false) => {
+      const prev = get().project;
+      try {
+        for (const asset of prev.media) {
+          if (asset.url) URL.revokeObjectURL(asset.url);
+          if (asset.live?.videoUrl) URL.revokeObjectURL(asset.live.videoUrl);
+        }
+      } catch {
+        /* noop */
+      }
+      clearMediaCache();
       const project = createEmptyProject(clampAspect(aspect));
       set({
         project,
@@ -530,6 +525,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         cropCellId: null,
         leftTab: silent ? get().leftTab : 'media',
         exportOpen: false,
+        preferencesOpen: false,
         toast: silent ? get().toast : null,
       });
     },
@@ -634,29 +630,43 @@ export const useEditorStore = create<EditorState>((set, get) => {
     // ------------------------------------------------------------- Media
     importMedia: async (files) => {
       const { items, failed } = await prepareMediaFiles(files);
-      const assets = items.map((i) => i.asset);
+      // Сохраняем последовательно и проверяем размер: параллельные записи
+      // больших blob'ов в IndexedDB WebKitGTK иногда обрезались.
+      // Несохранённые ассеты не попадают в проект (иначе после перезапуска
+      // ячейки остались бы пустыми), а их object URL/blob освобождаются.
+      const savedItems: typeof items = [];
+      const failedSaves: string[] = [];
+      for (const item of items) {
+        let ok = await saveMediaBlob(item.asset.id, item.stillBlob);
+        if (ok && item.asset.live && item.motionBlob) {
+          ok = await saveMotionBlob(item.asset.id, item.motionBlob);
+        }
+        if (!ok) {
+          failedSaves.push(item.asset.name);
+          await deleteMediaBlob(item.asset.id);
+          try {
+            URL.revokeObjectURL(item.asset.url);
+            if (item.asset.live?.videoUrl) URL.revokeObjectURL(item.asset.live.videoUrl);
+          } catch {
+            /* noop */
+          }
+          continue;
+        }
+        savedItems.push(item);
+      }
+      const assets = savedItems.map((i) => i.asset);
       if (assets.length > 0) {
         commitWithHistory((p) => ({ ...p, media: [...p.media, ...assets] }));
-        // Сохраняем последовательно и проверяем размер: параллельные записи
-        // больших blob'ов в IndexedDB WebKitGTK иногда обрезались.
-        const failedSaves: string[] = [];
-        for (const item of items) {
-          let ok = await saveMediaBlob(item.asset.id, item.stillBlob);
-          if (ok && item.asset.live && item.motionBlob) {
-            ok = await saveMotionBlob(item.asset.id, item.motionBlob);
-          }
-          if (!ok) failedSaves.push(item.asset.name);
-        }
-        if (failedSaves.length > 0) {
-          const names = failedSaves.slice(0, 3).join(', ') + (failedSaves.length > 3 ? '…' : '');
-          get().showToast(translateNow('media.importFailed', { names }), 'error');
-        }
-        for (const item of items) {
-          if (item.asset.live) trackEvent('live_imported', { source: item.asset.live.source });
-        }
-        if (items.some((item) => item.asset.live) && failedSaves.length === 0) {
-          get().showToast(translateNow('media.liveImported'), 'success');
-        }
+      }
+      if (failedSaves.length > 0) {
+        const names = failedSaves.slice(0, 3).join(', ') + (failedSaves.length > 3 ? '…' : '');
+        get().showToast(translateNow('media.importFailed', { names }), 'error');
+      }
+      for (const item of savedItems) {
+        if (item.asset.live) trackEvent('live_imported', { source: item.asset.live.source });
+      }
+      if (savedItems.some((item) => item.asset.live) && failedSaves.length === 0) {
+        get().showToast(translateNow('media.liveImported'), 'success');
       }
       return { assets, failed };
     },
@@ -856,6 +866,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     removeMediaAsset: (mediaId) => {
       const s = get();
+      const removed = s.project.media.find((m) => m.id === mediaId);
       commitWithHistory((p) => {
         const exists = p.media.some((m) => m.id === mediaId);
         if (!exists) return p;
@@ -870,6 +881,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
         }
         return { ...p, media, cells, mediaKeys };
       });
+      if (removed) {
+        try {
+          if (removed.url) URL.revokeObjectURL(removed.url);
+          if (removed.live?.videoUrl) URL.revokeObjectURL(removed.live.videoUrl);
+        } catch {
+          /* noop */
+        }
+        void deleteMediaBlob(mediaId);
+      }
       if (s.cropCellId && get().project.cells[s.cropCellId]?.mediaId == null) set({ cropCellId: null });
     },
 
